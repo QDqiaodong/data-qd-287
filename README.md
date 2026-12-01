@@ -152,13 +152,67 @@ digest, and an existing target keeps its bytes. A runnable walkthrough showing
 the actual bundle size, a budget refusal and a medium failure lives in
 `rescue_demo.py`.
 
+## Verified adoption: taking over points from a damaged medium
+
+When the primary backup medium develops bad blocks while its SQLite catalog is
+still readable, `Archive.adopt_verified` moves the points the operator selects
+onto a healthy legacy archive, reading the source archive but never writing
+it. A point is rebuilt from its parent chain and the surviving block rows: a
+truncated block row only donates the prefix bytes that still exist, and the
+point is accepted only when **every** final byte is deterministically known
+and the rebuilt image matches the point's stored SHA-256. A damaged ancestor
+is tolerated as long as a descendant fully repairs the unknown region, while
+ordinary `restore` and `export_rescue` keep verifying every layer as before.
+
+```python
+from archive import Archive, AdoptionRejected
+
+standby = Archive('/srv/standby/archive.db')        # existing legacy archive
+damaged = Archive('/media/primary/archive.db')      # legacy or managed, read-only
+try:
+    points, added_bytes = standby.adopt_verified(
+        damaged, ['extra', 'cut', 'clean'],
+        payload_limit=2 * 4096 + 83)                # new SQLite BLOB bytes only
+except AdoptionRejected as exc:
+    # exc.reason / exc.name explain the rejection; nothing was written.
+    print(exc.reason, exc.name)
+```
+
+How the rejection reasons tell a damaged point from a budget refusal:
+
+- `name_exists` (with `name`): the destination already stores that point name;
+  name conflicts are reported before any source point is examined.
+- `missing_point` (with `name`): the source catalog has no such point.
+- `unverified_point` (with `name`): some final byte is unknown (a truncated or
+  missing block row that no descendant overwrites) or the rebuilt image does
+  not match the stored digest. Such points stay on the damaged medium.
+- `payload_limit` (`name=None`): every requested point verified, but no layout
+  under the normal capture billing rules fits `payload_limit`. Each new point
+  may be a full point or an incremental child of any existing destination
+  point or another point in the same batch; identical full blocks and block
+  prefixes are shared, and short tail blocks keep their true length. If any
+  such layout fits, the batch is delivered.
+
+`payload_limit` is an integer of `0..128 MiB` (booleans rejected), the batch
+is one to eight distinct non-empty names of at most 128 UTF-8 bytes each, and
+a managed destination or using one archive as both source and destination
+raises `ValueError`. On success the whole batch commits in one transaction and
+returns `((name, sha256_hex), ...)` in request order plus the BLOB bytes
+actually added; on failure the destination keeps its original points and byte
+count exactly. After reopening the standby archive without the source medium,
+the adopted points work with `restore`, `capture(parent=...)` and `prune`
+under their normal verification and retention rules. A runnable walkthrough
+(including a truncated ancestor, the budget refusal and post-disconnect
+capture/prune) lives in `adopt_demo.py`.
+
 ## Running the tests and demos
 
 ```sh
-python3 -B -m unittest -v          # legacy + managed + rescue unit tests
+python3 -B -m unittest -v          # legacy + managed + rescue + adoption tests
 python3 -B demo.py                 # original single-file walkthrough
 python3 -u -B -I managed_demo.py   # enable, fill budget, reclaim, continue
 python3 -u -B -I rescue_demo.py    # offline rescue export/restore walkthrough
+python3 -u -B -I adopt_demo.py     # verified adoption from a damaged archive
 python3 -u -B -I acceptance.py     # multi-process reclamation acceptance
 python3 -u -B -I test_rescue.py    # full rescue acceptance scenarios
 python3 -u -B -I test_kill.py      # SIGKILL fault-domain checks

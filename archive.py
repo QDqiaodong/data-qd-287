@@ -47,6 +47,10 @@ RESCUE_VERSION = 1
 _RESCUE_HEADER_FIXED = 4 + 1 + 8
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 
+# Verified adoption limits.
+MAX_ADOPT_BYTES = 128 * 1024 * 1024
+MAX_ADOPT_NAMES = 8
+
 CATALOG = 'catalog.db'
 SIDECARS = ('', '-wal', '-shm')
 GEN = 'GEN'
@@ -86,6 +90,23 @@ class CaptureFull(Exception):
 
 class ArchiveBusy(Exception):
     """Raised on a short contention window; the call may be retried as-is."""
+
+
+class AdoptionRejected(Exception):
+    """Raised when a verified adoption batch cannot be accepted.
+
+    ``reason`` is one of ``name_exists`` (destination already stores the
+    requested point name), ``missing_point`` (the source has no such point),
+    ``unverified_point`` (no complete, digest-matching image can be rebuilt
+    from the damaged source) or ``payload_limit`` (no capture-rule layout fits
+    the byte budget; ``name`` is then ``None``).
+    """
+
+    def __init__(self, reason, name=None):
+        super().__init__('adoption rejected: %s%s'
+                         % (reason, '' if name is None else ' (%s)' % name))
+        self.reason = reason
+        self.name = name
 
 
 def reserve_for(image_bytes):
@@ -342,6 +363,23 @@ class Archive:
         if state is None:
             return _connect_legacy(self.path)
         return _connect_managed(state.catalog)
+
+    def _open_readonly(self):
+        """Open this archive's catalog in enforced read-only mode.
+
+        The ``mode=ro`` URI guarantees the connection cannot create or modify
+        anything on the source medium, including the schema of an empty or
+        half-initialised database.  Returns ``None`` when no catalog file has
+        ever been created.
+        """
+        state = self._current_state()
+        catalog = self.path if state is None else state.catalog
+        if not catalog.exists():
+            return None
+        db = sqlite3.connect(catalog.resolve(strict=False).as_uri() + '?mode=ro',
+                             uri=True, timeout=LOCK_TIMEOUT)
+        db.execute('PRAGMA query_only=ON')
+        return db
 
     @staticmethod
     def _chain(db, name):
@@ -851,6 +889,254 @@ class Archive:
             staged.write_bytes(bundle)
             os.link(staged, target)
         return digest, len(bundle)
+
+    # --------------------------------------------------------------- adoption
+    def adopt_verified(self, source, names, *, payload_limit):
+        """Adopt a batch of still-verifiable restore points from ``source``.
+
+        The source archive is opened in a read-only view.  Each requested
+        point is rebuilt tolerantly from its parent chain and surviving block
+        rows: truncated rows contribute only their surviving prefix, and the
+        point is accepted only when every final byte is deterministically
+        known and the rebuilt image matches the point's stored SHA-256.
+        Damaged ancestors are tolerated as long as those two conditions hold.
+
+        On success the whole batch commits in one transaction and
+        ``(points, added_bytes)`` is returned; on failure nothing is written.
+        """
+        if not isinstance(source, Archive):
+            raise ValueError('source must be an Archive instance')
+        if self._same_archive(source):
+            raise ValueError('source and destination must be different archives')
+        if self._current_state() is not None:
+            raise ValueError('the destination archive must not be managed')
+        if not isinstance(names, (list, tuple)):
+            raise ValueError('names must be a list or tuple of point names')
+        if not 1 <= len(names) <= MAX_ADOPT_NAMES:
+            raise ValueError('names must contain between 1 and %d points'
+                             % MAX_ADOPT_NAMES)
+        if any(not isinstance(name, str)
+               or not 1 <= len(name.encode('utf-8')) <= MAX_NAME_BYTES
+               for name in names):
+            raise ValueError('point names must be strings of 1..%d UTF-8 bytes'
+                             % MAX_NAME_BYTES)
+        if len(set(names)) != len(names):
+            raise ValueError('names must not contain duplicates')
+        if isinstance(payload_limit, bool) or not isinstance(payload_limit, int):
+            raise ValueError('payload_limit must be an integer number of bytes')
+        if not 0 <= payload_limit <= MAX_ADOPT_BYTES:
+            raise ValueError('payload_limit must be between 0 and %d bytes'
+                             % MAX_ADOPT_BYTES)
+
+        # Everything happens inside one transaction; any rejection rolls back
+        # so pre-existing destination points and payloads stay untouched.
+        with closing(_connect_legacy(self.path)) as dest_db, dest_db:
+            _ensure_schema(dest_db)
+            dest_db.execute('BEGIN IMMEDIATE')
+
+            # Step 1: destination name conflicts are checked first.
+            for name in names:
+                if dest_db.execute('SELECT 1 FROM point WHERE name=?',
+                                   (name,)).fetchone() is not None:
+                    dest_db.rollback()
+                    raise AdoptionRejected('name_exists', name)
+
+            # Step 2: verify source points in request order.  The source
+            # connection is read-only at the SQLite level.
+            verified = {}
+            src_db = source._open_readonly()
+            if src_db is None:
+                # No catalog file at all: every requested name is missing.
+                raise AdoptionRejected('missing_point', names[0])
+            with closing(src_db):
+                src_db.execute('BEGIN')
+                for name in names:
+                    try:
+                        rebuilt = self._rebuild_verified(src_db, name)
+                    except sqlite3.OperationalError:
+                        # No readable schema on the source medium.
+                        rebuilt = None
+                    if rebuilt is None:
+                        try:
+                            exists = src_db.execute(
+                                'SELECT 1 FROM point WHERE name=?',
+                                (name,)).fetchone() is not None
+                        except sqlite3.OperationalError:
+                            exists = False
+                        if not exists:
+                            raise AdoptionRejected('missing_point', name)
+                        raise AdoptionRejected('unverified_point', name)
+                    verified[name] = rebuilt
+
+            # Step 3: find a capture-rule layout inside the byte budget.
+            order, parents, cheapest = self._adopt_plan(dest_db, names, verified)
+            if cheapest > payload_limit:
+                raise AdoptionRejected('payload_limit', None)
+
+            # Step 4: materialise the layout.  Parents are inserted first, so
+            # the point foreign keys and materialisation chain stay valid.
+            added_bytes = 0
+            for name in order:
+                image, digest = verified[name]
+                parent = parents[name]
+                previous = self._materialize(dest_db, parent) \
+                    if parent is not None else b''
+                dest_db.execute('INSERT INTO point VALUES (?,?,?,?)',
+                                (name, parent, digest, len(image)))
+                for offset in range(0, len(image), BLOCK):
+                    chunk = image[offset:offset + BLOCK]
+                    if chunk == previous[offset:offset + len(chunk)]:
+                        continue
+                    dest_db.execute('INSERT INTO blocks VALUES (?,?,?)',
+                                    (name, offset // BLOCK, chunk))
+                    added_bytes += len(chunk)
+            points = tuple((name, verified[name][1]) for name in names)
+            return points, added_bytes
+
+    def _same_archive(self, other):
+        try:
+            return os.path.samefile(self.path, other.path)
+        except OSError:
+            try:
+                return (self.path.resolve(strict=False)
+                        == other.path.resolve(strict=False))
+            except OSError:
+                return False
+
+    @staticmethod
+    def _rebuild_verified(db, name):
+        """Tolerantly rebuild point ``name`` from a possibly damaged archive.
+
+        Returns ``(image, digest)`` when every final byte is deterministically
+        known and matches the stored digest, otherwise ``None``.  Unlike
+        ``_materialize``, per-layer ancestor digests are not enforced: a layer
+        whose own bytes are damaged may still be fully repaired by descendant
+        layers, and truncated block rows only donate their surviving prefix.
+        """
+        layers = []
+        seen = set()
+        cursor = name
+        while cursor is not None:
+            if cursor in seen:
+                return None
+            seen.add(cursor)
+            row = db.execute(
+                'SELECT parent,digest,size FROM point WHERE name=?',
+                (cursor,)).fetchone()
+            if row is None:
+                return None
+            parent, digest, length = row
+            if not isinstance(digest, str) or not _HEX64.fullmatch(digest) \
+                    or type(length) is not int \
+                    or not 0 <= length <= MAX_IMAGE:
+                return None
+            layers.append((cursor, digest, length))
+            cursor = parent
+
+        data = bytearray()
+        known = bytearray()
+        for step, _digest, length in reversed(layers):
+            if length < len(data):
+                # Shortening discards the tail, unknown bytes included.
+                del data[length:]
+                del known[length:]
+            elif length > len(data):
+                # Extension follows the archive's normal zero-fill rule, and
+                # those zero bytes are deterministic.
+                extra = length - len(data)
+                data.extend(b'\0' * extra)
+                known.extend(b'\1' * extra)
+            for index, chunk in db.execute(
+                    'SELECT idx,contents FROM blocks WHERE name=?', (step,)):
+                if type(index) is not int \
+                        or not isinstance(chunk, (bytes, bytearray)):
+                    return None
+                position = index * BLOCK
+                if not 0 <= position < length:
+                    return None
+                span = min(len(chunk), length - position)
+                if span:
+                    data[position:position + span] = bytes(chunk[:span])
+                    known[position:position + span] = b'\1' * span
+                # A truncated row leaves its missing suffix marked unknown;
+                # it must never be treated as inherited or zero bytes.
+
+        target_digest, target_length = layers[0][1], layers[0][2]
+        if len(data) != target_length or not all(known):
+            return None
+        if hashlib.sha256(data).hexdigest() != target_digest:
+            return None
+        return bytes(data), target_digest
+
+    @staticmethod
+    def _adopt_plan(db, names, verified):
+        """Cheapest acyclic parent layout for the batch under capture rules.
+
+        Each new point may be a full point or an incremental child of any
+        already-visible destination point or an earlier new point (the subset
+        mask ordering keeps the parent graph acyclic).  The cost is exactly
+        the number of SQLite BLOB bytes the capture rule would write, so the
+        minimum computed here is the delivery boundary promised by
+        ``adopt_verified``.
+        """
+        existing = tuple(row[0] for row in db.execute('SELECT name FROM point'))
+
+        def block_list(image):
+            return [image[off:off + BLOCK] for off in range(0, len(image), BLOCK)]
+
+        blocks = {name: block_list(verified[name][0]) for name in names}
+        parent_cache = {}
+
+        def parent_blocks(parent):
+            if parent in blocks:
+                return blocks[parent]
+            if parent not in parent_cache:
+                helper = object.__new__(Archive)
+                parent_cache[parent] = block_list(
+                    bytes(helper._materialize(db, parent)))
+            return parent_cache[parent]
+
+        def diff_cost(name, parent):
+            mine = blocks[name]
+            if parent is None:
+                return sum(len(chunk) for chunk in mine)
+            other = parent_blocks(parent)
+            cost = 0
+            for index, chunk in enumerate(mine):
+                if index >= len(other) or chunk != other[index]:
+                    cost += len(chunk)
+            return cost
+
+        size = len(names)
+        full_mask = (1 << size) - 1
+        index_of = {name: i for i, name in enumerate(names)}
+        infinity = float('inf')
+        # state[mask] = (cheapest cost, insertion order, parent per name)
+        state = {0: (0, (), {})}
+        for mask in range(full_mask + 1):
+            if mask not in state:
+                continue
+            total, order, chosen = state[mask]
+            for name in names:
+                bit = 1 << index_of[name]
+                if mask & bit:
+                    continue
+                candidates = [None]
+                candidates.extend(
+                    other for other in names
+                    if other != name and (mask & (1 << index_of[other])))
+                candidates.extend(existing)
+                for parent in candidates:
+                    new_total = total + diff_cost(name, parent)
+                    new_mask = mask | bit
+                    if new_total >= state.get(new_mask, (infinity,))[0]:
+                        continue
+                    new_chosen = dict(chosen)
+                    new_chosen[name] = parent
+                    state[new_mask] = (new_total, order + (name,), new_chosen)
+
+        cheapest, order, chosen = state[full_mask]
+        return order, chosen, cheapest
 
 
 # ------------------------------------------------------------- rescue internals
