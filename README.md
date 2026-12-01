@@ -88,13 +88,79 @@ contention window may raise `ArchiveBusy`; retry the call unchanged. A
 place; at `published` the new directory is live, confirmed writes survive, old
 readers finish, and the inodes they hold keep billing until they close.
 
+## Rescue bundles: restoring at an offline site
+
+When the disaster site only keeps an older, read-only reference image and the
+transport medium can carry just one small file, `Archive.export_rescue`
+packages one restore point for delivery without the source archive.
+
+```python
+from archive import Archive, RescueTooLarge
+
+archive = Archive('/srv/backup/archive.db')          # legacy or managed
+try:
+    digest, packed = archive.export_rescue(
+        'checkpoint', '/srv/backup/reference.bin',   # stable during the call, <= 16 MiB
+        '/media/rescue.bin', byte_limit=32 * 1024)
+except RescueTooLarge as exc:
+    # Nothing was written; raise the transport budget or change the point.
+    print(exc)
+```
+
+The image is still split into 4 KiB blocks (with the true short tail length).
+Every target block already present byte-for-byte in the reference image is
+referenced by its block number instead of being embedded, so one reference
+block may serve several target positions; all other blocks travel inside the
+bundle together with the point name, image digest, final length and an XOR
+parity blob per block length. The bundle is published only when its real file
+size fits `byte_limit` (1..32 MiB; booleans rejected), an existing target
+raises `FileExistsError`, and every ancestor digest is verified through the
+same SQLite view used by `capture`/`restore` (corrupt data raises
+`CorruptBackup`, an unknown point raises `KeyError`).
+
+At the site, the dispatcher hands the expected point name and image digest
+through a trusted channel, and the only local inputs are the bundle and a
+`read_reference(index, length)` callback over the old image:
+
+```python
+from archive import RescueUnavailable, restore_rescue
+
+def read_reference(index, length):
+    return old_image_device.read_block(index, length)   # <= 4096 bytes per call
+
+try:
+    size = restore_rescue(
+        '/media/rescue.bin', '/srv/restored.img',
+        expected_name='checkpoint', expected_sha256=digest,
+        read_reference=read_reference,
+        read_limit=126 * 4096)          # total bytes billable across all calls
+except RescueUnavailable as exc:
+    print(exc.reason)                   # 'wrong_point' | 'read_limit' | 'reference_unusable'
+```
+
+Each distinct reference block number is read once and every call (including
+short reads, `OSError`s and equal-length wrong content) is billed by requested
+length. One persistently failing block number is rebuilt from the in-bundle
+parity without any extra reads; more failures than promised can only publish
+when the reconstructed image still matches the dispatcher digest. A mismatched
+name or digest raises `RescueUnavailable('wrong_point')` with **zero**
+reference reads; an over-budget request is refused beforehand with
+`RescueUnavailable('read_limit')`; a malformed or tampered bundle (including
+anything over 32 MiB or declaring an image over 16 MiB) raises `ValueError`.
+The target appears only after the full image verifies against the dispatcher
+digest, and an existing target keeps its bytes. A runnable walkthrough showing
+the actual bundle size, a budget refusal and a medium failure lives in
+`rescue_demo.py`.
+
 ## Running the tests and demos
 
 ```sh
-python3 -B -m unittest -v          # legacy + managed unit tests
+python3 -B -m unittest -v          # legacy + managed + rescue unit tests
 python3 -B demo.py                 # original single-file walkthrough
 python3 -u -B -I managed_demo.py   # enable, fill budget, reclaim, continue
+python3 -u -B -I rescue_demo.py    # offline rescue export/restore walkthrough
 python3 -u -B -I acceptance.py     # multi-process reclamation acceptance
+python3 -u -B -I test_rescue.py    # full rescue acceptance scenarios
 python3 -u -B -I test_kill.py      # SIGKILL fault-domain checks
 python3 -u -B -I test_limits.py    # 128-point and two-restore ceilings
 ```

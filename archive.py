@@ -19,10 +19,13 @@ readers keep reading the old directory while new restores see the new one.
 """
 import fcntl
 import hashlib
+import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
+import struct
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -36,6 +39,14 @@ MAX_RETAIN = 128
 MAX_IN_FLIGHT_RESTORES = 2
 LOCK_TIMEOUT = 2.0
 
+# Rescue bundle limits and wire format.
+MAX_RESCUE_LIMIT = 32 * 1024 * 1024
+MAX_NAME_BYTES = 128
+RESCUE_MAGIC = b'RSCB'
+RESCUE_VERSION = 1
+_RESCUE_HEADER_FIXED = 4 + 1 + 8
+_HEX64 = re.compile(r'[0-9a-f]{64}')
+
 CATALOG = 'catalog.db'
 SIDECARS = ('', '-wal', '-shm')
 GEN = 'GEN'
@@ -48,6 +59,18 @@ SLOT_PREFIX = 'restore-'
 
 class CorruptBackup(Exception):
     pass
+
+
+class RescueTooLarge(Exception):
+    """Raised when a rescue bundle cannot fit inside the requested byte limit."""
+
+
+class RescueUnavailable(Exception):
+    """Raised at the offline site when the rescue cannot be published."""
+
+    def __init__(self, reason):
+        super().__init__('rescue unavailable: %s' % reason)
+        self.reason = reason
 
 
 class CaptureFull(Exception):
@@ -703,3 +726,403 @@ class Archive:
             keep_dir.rmdir()
         except OSError:
             pass
+
+    # ----------------------------------------------------------- rescue export
+    def export_rescue(self, name, reference, target, *, byte_limit):
+        """Export a self-contained rescue bundle for restore point ``name``.
+
+        Blocks already present (byte-for-byte, same length) in the read-only
+        ``reference`` image are referenced instead of embedded.  An XOR parity
+        blob per block length is shipped alongside them, so the offline site can
+        survive one permanently unusable reference block number without any
+        extra reference reads.  The bundle is published at ``target`` only when
+        its real file size is at most ``byte_limit`` bytes.
+        """
+        if not isinstance(name, str):
+            raise ValueError('point name must be a string')
+        name_bytes = name.encode('utf-8')
+        if not 1 <= len(name_bytes) <= MAX_NAME_BYTES:
+            raise ValueError('point name must be 1..%d UTF-8 bytes' % MAX_NAME_BYTES)
+        if isinstance(byte_limit, bool) or not isinstance(byte_limit, int):
+            raise ValueError('byte_limit must be an integer number of bytes')
+        if not 1 <= byte_limit <= MAX_RESCUE_LIMIT:
+            raise ValueError('byte_limit must be between 1 and %d bytes'
+                             % MAX_RESCUE_LIMIT)
+        target = Path(target)
+        if target.exists():
+            raise FileExistsError(str(target))
+        reference = Path(reference)
+        if reference.exists() and not reference.is_file():
+            raise ValueError('reference must be a regular file')
+        if reference.exists() and reference.stat().st_size > MAX_IMAGE:
+            raise ValueError('reference image exceeds %d bytes' % MAX_IMAGE)
+
+        # Read the point and every required ancestor through the same SQLite
+        # view used by capture/restore; this verifies every chain digest.
+        with closing(self._open()) as db:
+            db.execute('BEGIN')
+            image = bytes(self._materialize(db, name))
+        digest = hashlib.sha256(image).hexdigest()
+
+        # content digest -> reference block index, only complete equal-length
+        # blocks may be reused (the tail block keeps its own true length).
+        ref_index = {}
+        ref_length = {}
+        if reference.exists():
+            with open(reference, 'rb') as handle:
+                index = 0
+                while True:
+                    chunk = handle.read(BLOCK)
+                    if not chunk:
+                        break
+                    ref_index.setdefault(hashlib.sha256(chunk).digest(), index)
+                    ref_length[index] = len(chunk)
+                    index += 1
+
+        payload = bytearray()
+        blobs = []          # (kind, key, length, sha256)
+        blob_sha = {}       # (kind, key) -> digest bytes
+        entries = []
+        target_chunks = [image[off:off + BLOCK] for off in range(0, len(image), BLOCK)]
+        used_refs = set()
+
+        def append_blob(kind, key, data):
+            full = (kind, key)
+            if full in blob_sha:
+                return
+            offset = len(payload)
+            payload.extend(data)
+            checksum = hashlib.sha256(data).digest()
+            blob_sha[full] = checksum
+            blobs.append({'kind': kind, 'key': key, 'off': offset,
+                          'len': len(data), 'sha256': checksum.hex()})
+
+        for position, chunk in enumerate(target_chunks):
+            found = ref_index.get(hashlib.sha256(chunk).digest())
+            if found is not None and ref_length[found] == len(chunk):
+                entries.append({'pos': position, 'ref': found})
+                used_refs.add(found)
+            else:
+                key = 'b%d' % position
+                append_blob('inline', key, chunk)
+                entries.append({'pos': position, 'blob': key, 'len': len(chunk)})
+
+        # One XOR parity blob per distinct block length: XOR of every distinct
+        # referenced block of that length.  A single bad reference index is
+        # reconstructed from the parity and the still-readable blocks.
+        parity_groups = {}
+        for found in used_refs:
+            parity_groups.setdefault(ref_length[found], []).append(found)
+        parity = []
+        ref_digests = {}
+        for length in sorted(parity_groups):
+            indices = sorted(parity_groups[length])
+            acc = bytearray(length)
+            for found in indices:
+                block = _read_reference_file(reference, found, length)
+                if len(block) != length:
+                    raise CorruptBackup('reference block %d has the wrong length' % found)
+                ref_digests[str(found)] = hashlib.sha256(block).hexdigest()
+                for byte in range(length):
+                    acc[byte] ^= block[byte]
+            key = 'p%d' % length
+            append_blob('parity', key, bytes(acc))
+            parity.append({'len': length, 'blob': key, 'refs': indices})
+
+        header = {
+            'magic': RESCUE_MAGIC.decode('ascii'),
+            'version': RESCUE_VERSION,
+            'name': name,
+            'digest': digest,
+            'size': len(image),
+            'block': BLOCK,
+            'entries': entries,
+            'blobs': blobs,
+            'parity': parity,
+            'ref_digests': ref_digests,
+        }
+        bundle = _encode_rescue(header, bytes(payload))
+        if len(bundle) > byte_limit:
+            raise RescueTooLarge('rescue bundle needs %d bytes, limit is %d'
+                                 % (len(bundle), byte_limit))
+        # Publish only after the size check; failure never creates the target.
+        with TemporaryDirectory(dir=target.parent) as work:
+            staged = Path(work) / 'rescue.bin'
+            staged.write_bytes(bundle)
+            os.link(staged, target)
+        return digest, len(bundle)
+
+
+# ------------------------------------------------------------- rescue internals
+def _read_reference_file(reference, index, length):
+    with open(reference, 'rb') as handle:
+        handle.seek(index * BLOCK)
+        return handle.read(length)
+
+
+def _encode_rescue(header, payload):
+    header_bytes = (json.dumps(header, sort_keys=True,
+                               separators=(',', ':')).encode('utf-8'))
+    head = RESCUE_MAGIC + struct.pack('>BQ', RESCUE_VERSION, len(header_bytes))
+    body = head + header_bytes + payload
+    return body + hashlib.sha256(body).digest()
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_rescue(raw):
+    """Validate every structural detail of a rescue bundle.
+
+    Any malformed, truncated or tampered bundle raises ValueError.  Returned
+    blobs are additionally keyed by their declared digests.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < _RESCUE_HEADER_FIXED + 32:
+        raise ValueError('rescue bundle is truncated')
+    if raw[:4] != RESCUE_MAGIC:
+        raise ValueError('not a rescue bundle (bad magic)')
+    version, header_len = struct.unpack('>BQ', raw[4:13])
+    if version != RESCUE_VERSION:
+        raise ValueError('unsupported rescue bundle version %d' % version)
+    if header_len <= 0 or _RESCUE_HEADER_FIXED + header_len + 32 > len(raw):
+        raise ValueError('rescue bundle header is out of range')
+    payload_end = len(raw) - 32
+    payload = bytes(raw[_RESCUE_HEADER_FIXED + header_len:payload_end])
+    if hashlib.sha256(raw[:payload_end]).digest() != raw[payload_end:]:
+        raise ValueError('rescue bundle checksum mismatch')
+    try:
+        header = json.loads(raw[13:13 + header_len].decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError('rescue bundle header is not valid JSON') from exc
+    if not isinstance(header, dict):
+        raise ValueError('rescue bundle header is not an object')
+    name = header.get('name')
+    digest = header.get('digest')
+    size = header.get('size')
+    block = header.get('block')
+    entries = header.get('entries')
+    blobs = header.get('blobs')
+    parity = header.get('parity')
+    ref_digests = header.get('ref_digests')
+    if not isinstance(name, str) or not (1 <= len(name.encode('utf-8')) <= MAX_NAME_BYTES):
+        raise ValueError('rescue bundle carries an invalid point name')
+    if not isinstance(digest, str) or not _HEX64.fullmatch(digest):
+        raise ValueError('rescue bundle carries an invalid image digest')
+    if not _is_int(size) or not 0 <= size <= MAX_IMAGE:
+        raise ValueError('rescue bundle declares an invalid image size')
+    if block != BLOCK:
+        raise ValueError('rescue bundle uses an unsupported block size')
+    if not isinstance(entries, list) or not isinstance(blobs, list) \
+            or not isinstance(parity, list):
+        raise ValueError('rescue bundle sections have the wrong type')
+    expected_blocks = (size + BLOCK - 1) // BLOCK
+    if len(entries) != expected_blocks:
+        raise ValueError('rescue bundle entry count does not match image size')
+
+    blob_map = {}
+    for blob in blobs:
+        if not isinstance(blob, dict):
+            raise ValueError('rescue bundle blob descriptor is invalid')
+        key, kind, off, length, checksum = (blob.get('key'), blob.get('kind'),
+                                           blob.get('off'), blob.get('len'),
+                                           blob.get('sha256'))
+        if not isinstance(key, str) or kind not in ('inline', 'parity'):
+            raise ValueError('rescue bundle blob descriptor is invalid')
+        if not all(_is_int(v) for v in (off, length)) or off < 0 or length < 0:
+            raise ValueError('rescue bundle blob range is invalid')
+        if not isinstance(checksum, str) or not _HEX64.fullmatch(checksum):
+            raise ValueError('rescue bundle blob digest is invalid')
+        if off + length > len(payload) or key in blob_map:
+            raise ValueError('rescue bundle blob range overlaps or is duplicated')
+        data = payload[off:off + length]
+        if hashlib.sha256(data).hexdigest() != checksum:
+            raise ValueError('rescue bundle blob checksum mismatch')
+        blob_map[key] = (kind, data)
+
+    seen_positions = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not _is_int(entry.get('pos')):
+            raise ValueError('rescue bundle entry is invalid')
+        pos = entry['pos']
+        if not 0 <= pos < expected_blocks or pos in seen_positions:
+            raise ValueError('rescue bundle entry position is invalid or repeated')
+        seen_positions.add(pos)
+        true_length = min(BLOCK, size - pos * BLOCK)
+        if 'ref' in entry:
+            ref = entry['ref']
+            if not _is_int(ref) or ref < 0 or 'blob' in entry:
+                raise ValueError('rescue bundle reference entry is invalid')
+        elif 'blob' in entry:
+            key = entry['blob']
+            if not _is_int(entry.get('len', -1)) or entry['len'] != true_length:
+                raise ValueError('rescue bundle inline entry has the wrong length')
+            if key not in blob_map or blob_map[key][0] != 'inline' \
+                    or len(blob_map[key][1]) != true_length:
+                raise ValueError('rescue bundle inline blob is missing')
+        else:
+            raise ValueError('rescue bundle entry has no source')
+
+    plan = {}       # reference index -> true request length
+    parity_by_len = {}
+    for group in parity:
+        if not isinstance(group, dict):
+            raise ValueError('rescue bundle parity descriptor is invalid')
+        length, key, refs = group.get('len'), group.get('blob'), group.get('refs')
+        if not _is_int(length) or not 1 <= length <= BLOCK:
+            raise ValueError('rescue bundle parity length is invalid')
+        if not isinstance(key, str) or key not in blob_map \
+                or blob_map[key][0] != 'parity' or len(blob_map[key][1]) != length:
+            raise ValueError('rescue bundle parity blob is missing')
+        if not isinstance(refs, list) or not refs or len(set(refs)) != len(refs):
+            raise ValueError('rescue bundle parity member list is invalid')
+        for ref in refs:
+            if not _is_int(ref) or ref < 0:
+                raise ValueError('rescue bundle parity member is invalid')
+            if ref in plan and plan[ref] != length:
+                raise ValueError('reference block reused with conflicting lengths')
+            plan[ref] = length
+        parity_by_len[length] = (key, tuple(refs))
+
+    if not isinstance(ref_digests, dict) or len(ref_digests) != len(plan):
+        raise ValueError('rescue bundle reference digests are invalid')
+    expected_ref_digests = {}
+    for label, checksum in ref_digests.items():
+        if not isinstance(label, str) or not label.isdigit() \
+                or not isinstance(checksum, str) or not _HEX64.fullmatch(checksum):
+            raise ValueError('rescue bundle reference digest is invalid')
+        ref = int(label)
+        if ref not in plan:
+            raise ValueError('rescue bundle reference digest names an unused block')
+        expected_ref_digests[ref] = checksum
+    if set(expected_ref_digests) != set(plan):
+        raise ValueError('rescue bundle reference digest set is incomplete')
+
+    # Every referenced entry must belong to exactly one parity group, and
+    # parity groups must not name indices the entries never use.
+    for entry in entries:
+        if 'ref' in entry:
+            ref = entry['ref']
+            if ref not in plan:
+                raise ValueError('referenced block is missing parity protection')
+    for length, (_key, refs) in parity_by_len.items():
+        for ref in refs:
+            if plan.get(ref) != length:
+                raise ValueError('parity group names an unknown reference block')
+    return header, blob_map, plan, parity_by_len, expected_ref_digests
+
+
+def restore_rescue(bundle, target, *, expected_name, expected_sha256,
+                   read_reference, read_limit):
+    """Restore an image at the offline site from a rescue bundle.
+
+    The dispatcher-supplied name and image digest are checked before any
+    reference read.  Reference blocks are read at most once per distinct block
+    number; one persistently failing block number per length class is rebuilt
+    from the XOR parity carried inside the bundle.
+    """
+    if not isinstance(expected_name, str) \
+            or not (1 <= len(expected_name.encode('utf-8')) <= MAX_NAME_BYTES):
+        raise ValueError('expected_name must be a non-empty string of <= %d UTF-8 bytes'
+                         % MAX_NAME_BYTES)
+    if not isinstance(expected_sha256, str) or not _HEX64.fullmatch(expected_sha256):
+        raise ValueError('expected_sha256 must be 64 lowercase hexadecimal characters')
+    if not callable(read_reference):
+        raise ValueError('read_reference must be callable')
+    if not _is_int(read_limit) or not 0 <= read_limit <= MAX_IMAGE:
+        raise ValueError('read_limit must be an integer between 0 and %d bytes'
+                         % MAX_IMAGE)
+
+    bundle = Path(bundle)
+    try:
+        raw = bundle.read_bytes()
+    except FileNotFoundError:
+        raise
+    if len(raw) > MAX_RESCUE_LIMIT:
+        raise ValueError('rescue bundle exceeds the 32 MiB package limit')
+
+    header, blob_map, plan, parity_by_len, expected_ref_digests = _parse_rescue(raw)
+
+    # Identity checks happen with zero reference reads, so a same-named point
+    # from a different archive is rejected before touching the medium.
+    if header['name'] != expected_name or header['digest'] != expected_sha256:
+        raise RescueUnavailable('wrong_point')
+
+    target = Path(target)
+    if target.exists():
+        raise FileExistsError(str(target))
+
+    size = header['size']
+    needed = sum(plan.values())
+    if needed > read_limit:
+        # Fail before issuing the request that would breach the allowance.
+        raise RescueUnavailable('read_limit')
+
+    fetched = {}
+    spent = 0
+    failed = set()
+    for ref in sorted(plan):
+        length = plan[ref]
+        spent += length
+        if spent > read_limit:
+            raise RescueUnavailable('read_limit')
+        try:
+            result = read_reference(ref, length)
+        except OSError:
+            failed.add(ref)
+            continue
+        # A short read or equal-length wrong content both count as the one
+        # promised failure for this block number.
+        if not isinstance(result, (bytes, bytearray)) or len(result) != length \
+                or hashlib.sha256(result).hexdigest() != expected_ref_digests[ref]:
+            failed.add(ref)
+            continue
+        fetched[ref] = bytes(result)
+
+    # Reconstruct failed reference blocks per length class from its parity blob
+    # and the blocks that did read back correctly.
+    failed_by_len = {}
+    for ref in failed:
+        failed_by_len.setdefault(plan[ref], set()).add(ref)
+    for length, members in failed_by_len.items():
+        if length not in parity_by_len or len(members) > 1:
+            raise RescueUnavailable('reference_unusable')
+        broken = next(iter(members))
+        _key, refs = parity_by_len[length]
+        if broken not in refs:
+            raise RescueUnavailable('reference_unusable')
+        acc = bytearray(blob_map[parity_by_len[length][0]][1])
+        for ref in refs:
+            if ref == broken:
+                continue
+            if ref not in fetched:
+                raise RescueUnavailable('reference_unusable')
+            for byte in range(length):
+                acc[byte] ^= fetched[ref][byte]
+        fetched[broken] = bytes(acc)
+
+    # Assemble the image.  Referenced content is checked against its own length
+    # here; the dispatcher digest below is the final authority.
+    image = bytearray(size)
+    for entry in header['entries']:
+        pos = entry['pos']
+        offset = pos * BLOCK
+        true_length = min(BLOCK, size - offset)
+        if 'ref' in entry:
+            ref = entry['ref']
+            chunk = fetched.get(ref)
+            if chunk is None or len(chunk) != true_length:
+                raise RescueUnavailable('reference_unusable')
+        else:
+            chunk = blob_map[entry['blob']][1]
+        image[offset:offset + true_length] = chunk
+
+    if hashlib.sha256(image).hexdigest() != expected_sha256:
+        raise RescueUnavailable('reference_unusable')
+    # Same publication guarantee as Archive.restore: the target appears only
+    # after the full image is verified against the dispatcher digest.
+    with TemporaryDirectory(dir=target.parent) as work:
+        staged = Path(work) / 'restored.bin'
+        staged.write_bytes(bytes(image))
+        os.link(staged, target)
+    return size
