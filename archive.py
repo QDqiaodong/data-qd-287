@@ -51,6 +51,12 @@ _HEX64 = re.compile(r'[0-9a-f]{64}')
 MAX_ADOPT_BYTES = 128 * 1024 * 1024
 MAX_ADOPT_NAMES = 8
 
+# Live (online) image limits.
+LIVE_MAX_BLOCKS = 4096
+LIVE_MIN_BLOCKS = 1
+MAX_LIVE_BATCH = 16
+MAX_LIVE_LIMIT = 64
+
 CATALOG = 'catalog.db'
 SIDECARS = ('', '-wal', '-shm')
 GEN = 'GEN'
@@ -90,6 +96,21 @@ class CaptureFull(Exception):
 
 class ArchiveBusy(Exception):
     """Raised on a short contention window; the call may be retried as-is."""
+
+
+class SnapshotFull(Exception):
+    """Raised when a live write would exceed the capture's extra-block budget.
+
+    ``required_blocks`` is the whole extra-version total the batch would occupy
+    if it took effect, and ``limit_blocks`` is the capture's limit.  The batch
+    did not take effect and no budget was consumed.
+    """
+
+    def __init__(self, required_blocks, limit_blocks):
+        super().__init__('snapshot budget exceeded: need %d block versions, '
+                         'limit is %d' % (required_blocks, limit_blocks))
+        self.required_blocks = required_blocks
+        self.limit_blocks = limit_blocks
 
 
 class AdoptionRejected(Exception):
@@ -212,6 +233,382 @@ class _ManagedState:
     @property
     def catalog(self):
         return self.root / ('%s%d' % (GEN_PREFIX, self.generation)) / CATALOG
+
+
+def _live_connect(dbpath):
+    db = sqlite3.connect(dbpath, timeout=LOCK_TIMEOUT, isolation_level=None)
+    db.execute('PRAGMA busy_timeout=%d' % int(LOCK_TIMEOUT * 1000))
+    db.execute('PRAGMA synchronous=NORMAL')
+    db.execute('PRAGMA foreign_keys=OFF')
+    return db
+
+
+def _proc_start_time(pid):
+    """Kernel start time of ``pid`` (clock ticks since boot), or None."""
+    try:
+        with open('/proc/%d/stat' % pid, 'rb') as handle:
+            data = handle.read().decode('ascii', 'replace')
+        fields = data[data.rindex(')') + 2:].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _live_owner_alive(pid, start):
+    """True while the capture owner still runs (guards against PID reuse)."""
+    if not _pid_alive(pid):
+        return False
+    if start is None:
+        return True
+    current = _proc_start_time(pid)
+    if current is None:
+        return True
+    return current == start
+
+
+def _fsync_path(path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class LiveImage:
+    """A fixed-length image that an online process overwrites block by block.
+
+    ``LiveImage.create(path, source)`` copies a stable regular file into a
+    dedicated directory at ``path``; afterwards the image consists of a fixed
+    number (1..4096) of complete 4096-byte blocks.  Writers may overwrite any
+    block at any time, while a single concurrent ``Archive.capture_live`` reads
+    one coherent point-in-time view and publishes it as a normal restore point.
+
+    The directory holds exactly two regular files: ``live.db`` (a small SQLite
+    database with the current blocks, one preserved pre-capture version per
+    charged block, and the active-capture bookkeeping) and ``MANIFEST``.  No
+    WAL is used, so the observable file length stays bounded.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        if not self.path.is_dir():
+            raise FileNotFoundError(str(self.path))
+        manifest_path = self.path / 'MANIFEST'
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except FileNotFoundError:
+            raise FileNotFoundError(str(self.path)) from None
+        except (OSError, ValueError) as exc:
+            raise CorruptBackup('live image manifest is unreadable') from exc
+        if not isinstance(manifest, dict) or manifest.get('format') != 1:
+            raise CorruptBackup('live image manifest has an unknown format')
+        blocks = manifest.get('blocks')
+        if type(blocks) is not int or not LIVE_MIN_BLOCKS <= blocks <= LIVE_MAX_BLOCKS:
+            raise CorruptBackup('live image manifest has an invalid block count')
+        dbpath = self.path / 'live.db'
+        if not dbpath.is_file():
+            raise FileNotFoundError(str(self.path))
+        self._dbpath = str(dbpath)
+        self._blocks = blocks
+
+    # ------------------------------------------------------------------ create
+    @classmethod
+    def create(cls, path, source):
+        path = Path(path)
+        source = Path(source)
+        if os.path.lexists(str(path)):
+            raise FileExistsError(str(path))
+        if source.is_dir():
+            raise ValueError('source must be a regular file')
+        with open(source, 'rb') as handle:
+            image = handle.read(MAX_IMAGE + 1)
+        if len(image) > MAX_IMAGE:
+            raise ValueError('source image exceeds the %d-byte live limit' % MAX_IMAGE)
+        if len(image) % BLOCK:
+            raise ValueError('live image needs whole %d-byte blocks' % BLOCK)
+        blocks = len(image) // BLOCK
+        if not LIVE_MIN_BLOCKS <= blocks <= LIVE_MAX_BLOCKS:
+            raise ValueError('live image needs between %d and %d blocks'
+                             % (LIVE_MIN_BLOCKS, LIVE_MAX_BLOCKS))
+
+        staging = path.with_name('%s.live-%d-%d' % (path.name, os.getpid(), time.time_ns()))
+        try:
+            os.mkdir(staging)
+            dbpath = staging / 'live.db'
+            db = _live_connect(str(dbpath))
+            try:
+                db.execute('PRAGMA journal_mode=DELETE')
+                db.execute('CREATE TABLE blocks (idx INTEGER PRIMARY KEY, '
+                           'data BLOB NOT NULL)')
+                db.execute('CREATE TABLE versions (idx INTEGER PRIMARY KEY, '
+                           'data BLOB NOT NULL)')
+                db.execute('CREATE TABLE capture (id INTEGER PRIMARY KEY, '
+                           'owner INTEGER NOT NULL, ostart INTEGER NOT NULL, '
+                           'token TEXT NOT NULL, total INTEGER NOT NULL, '
+                           'copied INTEGER NOT NULL, lim INTEGER NOT NULL)')
+                db.execute('BEGIN IMMEDIATE')
+                for index in range(blocks):
+                    chunk = image[index * BLOCK:(index + 1) * BLOCK]
+                    db.execute('INSERT INTO blocks VALUES (?,?)', (index, chunk))
+                db.execute('COMMIT')
+            finally:
+                db.close()
+            (staging / 'MANIFEST').write_text(
+                json.dumps({'format': 1, 'blocks': blocks, 'block_size': BLOCK},
+                           sort_keys=True) + '\n')
+            _fsync_path(staging / 'live.db')
+            _fsync_path(staging / 'MANIFEST')
+            _fsync_path(staging)
+            os.rename(staging, path)
+            _fsync_path(path.parent)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return cls(path)
+
+    # -------------------------------------------------------------- validation
+    def _validate_indices(self, indices, what):
+        if not isinstance(indices, (list, tuple)):
+            raise ValueError('%s must be a list or tuple' % what)
+        if not 1 <= len(indices) <= MAX_LIVE_BATCH:
+            raise ValueError('%s must contain between 1 and %d indices'
+                             % (what, MAX_LIVE_BATCH))
+        seen = set()
+        for index in indices:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError('block indices must be integers')
+            if not 0 <= index < self._blocks:
+                raise ValueError('block index %d is out of range' % index)
+            if index in seen:
+                raise ValueError('block indices must be distinct')
+            seen.add(index)
+
+    # ------------------------------------------------------------------ reading
+    def read_blocks(self, indices):
+        self._validate_indices(indices, 'indices')
+        db = _live_connect(self._dbpath)
+        try:
+            db.execute('BEGIN')
+            values = tuple(bytes(db.execute(
+                'SELECT data FROM blocks WHERE idx=?', (index,)).fetchone()[0])
+                for index in indices)
+            db.execute('COMMIT')
+            return values
+        finally:
+            db.close()
+
+    # --------------------------------------------------- internal transactions
+    @staticmethod
+    def _rollback(db):
+        try:
+            db.execute('ROLLBACK')
+        except sqlite3.Error:
+            pass
+
+    def _sweep_stale(self, db):
+        """Drop an active-capture record whose owning process has died."""
+        row = db.execute('SELECT owner,ostart FROM capture WHERE id=1').fetchone()
+        if row is None:
+            return False
+        if _live_owner_alive(row[0], row[1]):
+            return False
+        db.execute('DELETE FROM versions')
+        db.execute('DELETE FROM capture')
+        return True
+
+    # ------------------------------------------------------------------ writing
+    def write_blocks(self, updates):
+        if not isinstance(updates, (list, tuple)):
+            raise ValueError('updates must be a list or tuple of (index, bytes) pairs')
+        if not 1 <= len(updates) <= MAX_LIVE_BATCH:
+            raise ValueError('updates must contain between 1 and %d pairs'
+                             % MAX_LIVE_BATCH)
+        parsed = []
+        seen = set()
+        for pair in updates:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError('each update must be an (index, bytes) pair')
+            index, value = pair
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError('block indices must be integers')
+            if not 0 <= index < self._blocks:
+                raise ValueError('block index %d is out of range' % index)
+            if index in seen:
+                raise ValueError('block indices must be distinct')
+            if not isinstance(value, bytes) or len(value) != BLOCK:
+                raise ValueError('each update value must be exactly %d bytes' % BLOCK)
+            seen.add(index)
+            parsed.append((index, value))
+
+        db = _live_connect(self._dbpath)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            self._sweep_stale(db)
+            row = db.execute('SELECT copied,lim FROM capture WHERE id=1').fetchone()
+            active = row is not None
+            copied, limit = (row[0], row[1]) if active else (0, None)
+
+            versions = {index: bytes(data) for index, data in db.execute(
+                'SELECT idx,data FROM versions')}
+            wanted = dict(parsed)
+            needed = set(wanted) | set(versions)
+            current = {index: bytes(db.execute(
+                'SELECT data FROM blocks WHERE idx=?', (index,)).fetchone()[0])
+                for index in needed}
+
+            # Blocks outside the delivered prefix whose new value would differ
+            # from the fixed start-point value must preserve that old value.
+            keep = set()
+            charged = 0
+            for index in needed:
+                if not active or index < copied:
+                    continue
+                point = versions.get(index, current[index])
+                result = wanted.get(index, current[index])
+                if result != point:
+                    keep.add(index)
+                    charged += 1
+            if active and charged > limit:
+                self._rollback(db)
+                raise SnapshotFull(charged, limit)
+
+            # Restoring a start-point value frees its charge immediately.
+            for index in set(versions) - keep:
+                db.execute('DELETE FROM versions WHERE idx=?', (index,))
+            for index in keep - set(versions):
+                db.execute('INSERT INTO versions VALUES (?,?)',
+                           (index, current[index]))
+            for index, value in wanted.items():
+                db.execute('UPDATE blocks SET data=? WHERE idx=?', (value, index))
+            db.execute('COMMIT')
+            return len(parsed)
+        except BaseException:
+            self._rollback(db)
+            raise
+        finally:
+            db.close()
+
+    # -------------------------------------------------------------- snapshots
+    def snapshot_usage(self):
+        db = _live_connect(self._dbpath)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            self._sweep_stale(db)
+            db.execute('COMMIT')
+            db.execute('BEGIN')
+            row = db.execute('SELECT copied,total,lim FROM capture '
+                             'WHERE id=1').fetchone()
+            if row is None:
+                db.execute('COMMIT')
+                return None
+            copied, total, limit = row[0], row[1], row[2]
+            charged = db.execute('SELECT COUNT(*) FROM versions WHERE idx>=?',
+                                 (copied,)).fetchone()[0]
+            db.execute('COMMIT')
+            return (copied, total, charged, limit)
+        finally:
+            db.close()
+
+    # --------------------------------------------------- capture-side protocol
+    def _begin_capture(self, limit):
+        token = os.urandom(8).hex()
+        db = _live_connect(self._dbpath)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT owner,ostart FROM capture WHERE id=1').fetchone()
+            if row is not None and _live_owner_alive(row[0], row[1]):
+                self._rollback(db)
+                raise ArchiveBusy('a live capture is already active for this image')
+            # A dead owner's leftover start-point versions are superseded by
+            # the current blocks, which hold every confirmed byte.  Drop them
+            # so the fresh start point is exactly the confirmed state.
+            db.execute('DELETE FROM versions')
+            db.execute('DELETE FROM capture')
+            db.execute('INSERT INTO capture VALUES (1,?,?,?,?,?,?)',
+                       (os.getpid(), _proc_start_time(os.getpid()), token,
+                        self._blocks, 0, limit))
+            db.execute('COMMIT')
+            return token
+        except BaseException:
+            self._rollback(db)
+            raise
+        finally:
+            db.close()
+
+    def _deliver(self, token, index):
+        """Hand the fixed point value of ``index`` to the capture, in place.
+
+        The preserved version of an undelivered block (or, when none is
+        needed, its untouched current value, since a charged block always has
+        a preserved version) is returned and the capture cursor advances.  Any
+        later overwrite of this block no longer needs a version.
+        """
+        db = _live_connect(self._dbpath)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT copied,token FROM capture WHERE id=1').fetchone()
+            if row is None or row[1] != token:
+                self._rollback(db)
+                raise ArchiveBusy('the live capture is no longer active')
+            if row[0] != index:
+                self._rollback(db)
+                raise ArchiveBusy('the live capture cursor moved unexpectedly')
+            version = db.execute('SELECT data FROM versions WHERE idx=?',
+                                 (index,)).fetchone()
+            if version is not None:
+                value = bytes(version[0])
+                db.execute('DELETE FROM versions WHERE idx=?', (index,))
+            else:
+                value = bytes(db.execute('SELECT data FROM blocks WHERE idx=?',
+                                         (index,)).fetchone()[0])
+            db.execute('UPDATE capture SET copied=? WHERE id=1', (index + 1,))
+            db.execute('COMMIT')
+            return value
+        except BaseException:
+            self._rollback(db)
+            raise
+        finally:
+            db.close()
+
+    def _end_capture(self, token):
+        db = _live_connect(self._dbpath)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT token FROM capture WHERE id=1').fetchone()
+            if row is not None and row[0] == token:
+                # Current blocks hold every confirmed byte; preserved start
+                # point values are no longer needed once this capture ends.
+                db.execute('DELETE FROM versions')
+                db.execute('DELETE FROM capture')
+            db.execute('COMMIT')
+        except sqlite3.Error:
+            self._rollback(db)
+        finally:
+            db.close()
+
+    # --------------------------------------------------------------- accounting
+    def storage_bytes(self):
+        """Total ``st_size`` of the regular files in this live directory."""
+        seen = set()
+        total = 0
+        for current, _dirs, names in os.walk(self.path):
+            for name in names:
+                path = os.path.join(current, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += st.st_size
+        return total
 
 
 class Archive:
@@ -422,6 +819,10 @@ class Archive:
             image = file.read(MAX_IMAGE + 1)
         if len(image) > MAX_IMAGE:
             raise ValueError('image exceeds backup limit')
+        return self.capture_image(name, image, parent=parent)
+
+    def capture_image(self, name, image, *, parent=None):
+        """The ordinary capture flow for an already stable byte image."""
         state = self._current_state()
         if state is None:
             return self._capture_legacy(name, image, parent)
@@ -460,6 +861,72 @@ class Archive:
                 db.execute('INSERT INTO blocks VALUES (?,?,?)', (name, offset // BLOCK, data))
                 changed += 1
             return changed
+
+    def capture_live(self, name, live, *, snapshot_limit_blocks, parent=None,
+                     on_progress=None):
+        """Capture one fixed point of an online :class:`LiveImage`.
+
+        ``live`` must be an already-opened :class:`LiveImage`.  Its start point
+        includes every write confirmed before the call.  Blocks are read in
+        increasing index order and each one is handed to the backup as soon as
+        it is consumed, so ``on_progress(copied, total)`` runs with
+        ``copied = 0`` once the point is fixed and then once per consumed
+        block; on return, the first ``copied`` blocks' bytes are in the backup's
+        custody.  The callback may block: it holds no lock that would stop
+        other processes from reading, writing or inspecting the image, and a
+        writer is admitted or refused without waiting for the backup.  The
+        point is published only after the whole image has entered the ordinary
+        capture flow.
+
+        ``snapshot_limit_blocks`` bounds the number of preserved pre-point
+        versions of blocks that have not been delivered yet; a write that would
+        exceed it raises :class:`SnapshotFull`.  A capture that fails, is
+        interrupted by the death of its process (detected by any later reader,
+        writer or inspector without that process), or whose callback raises
+        releases every such budget again and leaves the latest confirmed bytes
+        readable.  Only one online capture may run per image at a time; a
+        second attempt raises :class:`ArchiveBusy`.
+        """
+        if not isinstance(live, LiveImage):
+            raise ValueError('live must be an already-opened LiveImage')
+        if not isinstance(name, str) or not name:
+            raise ValueError('point requires an ID')
+        if isinstance(snapshot_limit_blocks, bool) \
+                or not isinstance(snapshot_limit_blocks, int):
+            raise ValueError('snapshot_limit_blocks must be an integer')
+        if not 0 <= snapshot_limit_blocks <= MAX_LIVE_LIMIT:
+            raise ValueError('snapshot_limit_blocks must be between 0 and %d'
+                             % MAX_LIVE_LIMIT)
+        if on_progress is not None and not callable(on_progress):
+            raise ValueError('on_progress must be callable')
+
+        token = live._begin_capture(snapshot_limit_blocks)
+        try:
+            return self._capture_stream(name, live, token, parent, on_progress)
+        finally:
+            # Success releases the budget after the point is published; any
+            # failure (rejected capture, raising callback, process exit) also
+            # releases it, leaving the latest confirmed bytes in place.
+            live._end_capture(token)
+
+    def _capture_stream(self, name, live, token, parent, on_progress):
+        """Deliver every block in index order, then enter the ordinary capture flow.
+
+        Delivered blocks are kept in memory only; the archive receives the
+        complete image in one piece once the last block has been delivered,
+        exactly as it would receive a stable file.  The callback is never
+        invoked while the live database lock is held.
+        """
+        total = live._blocks
+        chunks = []
+        if on_progress is not None:
+            on_progress(0, total)
+        for index in range(total):
+            chunks.append(live._deliver(token, index))
+            if on_progress is not None:
+                on_progress(index + 1, total)
+        image = b''.join(chunks)
+        return self.capture_image(name, image, parent=parent)
 
     # --------------------------------------------------------------- restore
     def restore(self, name, target, *, on_snapshot=None):

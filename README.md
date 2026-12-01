@@ -205,6 +205,86 @@ under their normal verification and retention rules. A runnable walkthrough
 (including a truncated ancestor, the budget refusal and post-disconnect
 capture/prune) lives in `adopt_demo.py`.
 
+## Live images: capturing one instant while writes continue
+
+An upstream process that keeps overwriting a fixed-length block image cannot
+be read by `capture` safely. `LiveImage` turns such a source into a small
+SQLite-backed image inside its own directory, so writers can keep acknowledging
+writes while a capture fixes one point-in-time view.
+
+```python
+from archive import Archive, LiveImage, SnapshotFull
+
+# One-time: copy the stable regular file into a dedicated directory.
+live = LiveImage.create('/srv/live/slot', '/srv/stable/initial.bin')
+live = LiveImage('/srv/live/slot')          # reopen later, same directory
+
+# Writers use whole 4096-byte blocks, one to sixteen per batch.
+live.write_blocks([(3, chunk_a), (7, chunk_b)])
+blocks = live.read_blocks([0, 1, 2])        # one current view, request order
+
+# The backup side fixes its start point and reads it in block order.
+archive = Archive('/srv/backup/archive.db')
+changed = archive.capture_live('nightly', live, snapshot_limit_blocks=8,
+                               parent='previous')
+```
+
+`create(path, source)` accepts a stable regular file of 1..4096 complete
+4096-byte blocks; `path` must not exist (`FileExistsError`) and the image length
+is fixed afterwards. The source directory and archive stay independent. `read_blocks`/`write_blocks`
+take 1..16 distinct integer indices (booleans and out-of-range values are
+`ValueError`, and a rejected call changes nothing). A successful write batch
+takes effect as a whole and is immediately visible to readers; retrying an
+identical batch is an ordinary overwrite. At most two online writer processes
+may run at once (SQLite serialises them).
+
+`capture_live(name, live, *, snapshot_limit_blocks, parent=None,
+on_progress=None)` validates its limit (integer `0..64`, booleans rejected) and
+otherwise shares `capture`'s parent handling, return value and archive-write
+errors, for legacy and managed archives alike. The fixed start point includes
+every write confirmed before the call. Blocks are delivered in increasing index
+order; `on_progress(copied, total)` fires with `copied=0` once the point is fixed
+and then once per consumed block. While paused, the callback holds no lock that
+blocks other processes' reads, writes or queries, and each write still gets an
+immediate admit/refuse answer. The point appears only after the complete image
+entered the ordinary capture flow; a capture killed before the last block
+delivery publishes nothing.
+
+For each still-undelivered block whose current value differs from the start
+point, one additional version is preserved. A multi-block write is admitted by
+the *number of blocks it replaces*, so repeatedly overwriting the same
+undelivered block still costs one, and restoring its start-point value frees
+the charge immediately. Delivered blocks never add a charge again. Equality
+fits; otherwise `SnapshotFull` carries `required_blocks` (the total the batch
+would need) and `limit_blocks`, and the batch does not take effect.
+
+```python
+try:
+    live.write_blocks(batch)
+except SnapshotFull as full:
+    # Nothing was written. Retry unchanged after the backup has consumed
+    # more blocks (check live.snapshot_usage()), or wait for the capture
+    # to finish and retry, or shrink the batch.
+    copied, total, charged, limit = live.snapshot_usage()
+    if charged >= limit:
+        pass  # wait / retry later
+```
+
+`snapshot_usage()` returns `(copied, total, charged_blocks, limit_blocks)` while
+a capture is active and `None` otherwise. The live directory keeps at most
+`512 KiB + (snapshot_limit_blocks + 16) * 4096` bytes of growth from its
+post-creation length: the current image, one preserved start-point version per
+charged block, and transient batch overhead. Delivered blocks are never copied
+to a second full image; a backup killed before its last delivery releases
+admission automatically (detected by an unrelated instance on the next
+read/write), and the latest confirmed bytes stay readable. A capture rejected by
+`CaptureFull` or whose callback raises also ends its admission restriction.
+
+A runnable walkthrough (pause at `copied=0`, 192 overwrites, refusals, delivery,
+restore verification, and a SIGKILL recovery) lives in `live_demo.py`; the
+scripted acceptance (including a second process that writes while the backup's
+callback is paused) lives in `test_live.py`.
+
 ## Running the tests and demos
 
 ```sh
@@ -217,6 +297,8 @@ python3 -u -B -I acceptance.py     # multi-process reclamation acceptance
 python3 -u -B -I test_rescue.py    # full rescue acceptance scenarios
 python3 -u -B -I test_kill.py      # SIGKILL fault-domain checks
 python3 -u -B -I test_limits.py    # 128-point and two-restore ceilings
+python3 -u -B -I test_live.py      # online capture acceptance (incl. SIGKILL)
+python3 -u -B -I live_demo.py      # live write admission walkthrough
 ```
 
 Original demo output:
