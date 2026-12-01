@@ -57,6 +57,19 @@ LIVE_MIN_BLOCKS = 1
 MAX_LIVE_BATCH = 16
 MAX_LIVE_LIMIT = 64
 
+# Online block-device rollback limits and state layout (all state lives in the
+# dedicated directory handed to RollbackVolume).
+ROLLBACK_FORMAT = 1
+MAX_ROLLBACK_LIMIT = 64
+ROLLBACK_DEVICE_ID_MAX_BYTES = MAX_NAME_BYTES
+ROLLBACK_META = 'VOLUME.json'
+ROLLBACK_DB = 'volume.db'
+ROLLBACK_LOCK = 'rollback.lock'
+ROLLBACK_UNDO_PREFIX = 'undo-'
+ROLLBACK_PHASE_PLAN = 'plan'
+ROLLBACK_PHASE_WRITING = 'writing'
+ROLLBACK_PHASE_PUBLISHED = 'published'
+
 CATALOG = 'catalog.db'
 SIDECARS = ('', '-wal', '-shm')
 GEN = 'GEN'
@@ -128,6 +141,34 @@ class AdoptionRejected(Exception):
                          % (reason, '' if name is None else ' (%s)' % name))
         self.reason = reason
         self.name = name
+
+
+class RollbackTooLarge(Exception):
+    """Raised when the fixed delta set needs more blocks than the quota.
+
+    ``required_blocks`` is the size of the fixed difference set ``D`` and
+    ``limit_blocks`` is the requested ``delta_limit_blocks``.  The volume and
+    the device are untouched and no rollback state is published.
+    """
+
+    def __init__(self, required_blocks, limit_blocks):
+        super().__init__('rollback delta exceeds quota: required=%d limit=%d'
+                         % (required_blocks, limit_blocks))
+        self.required_blocks = required_blocks
+        self.limit_blocks = limit_blocks
+
+
+class RollbackProtected(Exception):
+    """A normal write hit a block of the fixed delta set before publication.
+
+    The requested block's value is unchanged.  Retrying the same write after the
+    rollback generation is published is an ordinary overwrite.
+    """
+
+    def __init__(self, index):
+        super().__init__('block %d is protected while the rollback is unpublished'
+                         % index)
+        self.index = index
 
 
 def reserve_for(image_bytes):
@@ -611,6 +652,436 @@ class LiveImage:
         return total
 
 
+def _validate_block_device(device):
+    """Validate the caller-supplied block device identity and geometry."""
+    device_id = getattr(device, 'device_id', None)
+    if not isinstance(device_id, str) or not device_id:
+        raise ValueError('device_id must be a non-empty UTF-8 string')
+    if not 1 <= len(device_id.encode('utf-8')) <= ROLLBACK_DEVICE_ID_MAX_BYTES:
+        raise ValueError('device_id must be 1..%d UTF-8 bytes'
+                         % ROLLBACK_DEVICE_ID_MAX_BYTES)
+    block_count = getattr(device, 'block_count', None)
+    if isinstance(block_count, bool) or not isinstance(block_count, int):
+        raise ValueError('block_count must be an integer')
+    if not LIVE_MIN_BLOCKS <= block_count <= LIVE_MAX_BLOCKS:
+        raise ValueError('block_count must be between %d and %d'
+                         % (LIVE_MIN_BLOCKS, LIVE_MAX_BLOCKS))
+    if not callable(getattr(device, 'read_block', None)) \
+            or not callable(getattr(device, 'write_block', None)):
+        raise ValueError('device must provide read_block(index) and '
+                         'write_block(index, data)')
+    return device_id, block_count
+
+
+_ROLLBACK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rollback (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    owner_pid INTEGER NOT NULL,
+    owner_start TEXT,
+    target_epoch INTEGER NOT NULL,
+    d_indices TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    limit_blocks INTEGER NOT NULL,
+    point_name TEXT NOT NULL
+);
+"""
+
+
+class RollbackVolume:
+    """A fixed block device with a durable, generation-aware state directory.
+
+    The device itself is supplied by the caller (any object exposing stable
+    ``device_id``, ``block_count`` and whole-block ``read_block`` /
+    ``write_block`` methods).  ``path`` is a dedicated directory outside the
+    device that holds only small bookkeeping plus one immutable 4 KiB undo
+    file per block of the fixed rollback delta.  The public epoch starts at 0
+    and advances by one at each rollback publication; ordinary writes never
+    change it.
+
+    While a rollback is fixed but not yet published, reads of delta blocks are
+    served from the undo files, so every observer sees one coherent old
+    generation even while the device is being overwritten block by block.  The
+    epoch pointer and the rollback phase commit in one SQLite transaction;
+    publication is the single generation switch.  A rollback process killed
+    at any point leaves a recoverable boundary: a new ``RollbackVolume`` on
+    the same directory finishes the undo (pre-publication) or the cleanup
+    (post-publication) automatically.
+    """
+
+    def __init__(self, path, device):
+        self.path = Path(path)
+        if not self.path.is_dir():
+            raise FileNotFoundError(str(self.path))
+        self.device = device
+        device_id, block_count = _validate_block_device(device)
+        self.block_count = block_count
+        self._blocks = block_count
+
+        meta_path = self.path / ROLLBACK_META
+        try:
+            meta = json.loads(meta_path.read_text())
+        except FileNotFoundError:
+            raise FileNotFoundError(str(meta_path)) from None
+        except (OSError, ValueError) as exc:
+            raise CorruptBackup('rollback volume manifest is unreadable') from exc
+        if not isinstance(meta, dict) or meta.get('format') != ROLLBACK_FORMAT:
+            raise CorruptBackup('rollback volume manifest has an unknown format')
+        if meta.get('device_id') != device_id \
+                or meta.get('block_count') != block_count:
+            raise ValueError('device identity or block count does not match '
+                             'the rollback volume state')
+        self._device_id = meta['device_id']
+        self._dbpath = str(self.path / ROLLBACK_DB)
+        if not os.path.isfile(self._dbpath):
+            raise FileNotFoundError(str(self._dbpath))
+        # Reconcile a rollback left by a process that exited (or a call that
+        # raised after persisting its boundary).  When the rollback lock is
+        # held, another rollback is live and this object is an observer.
+        self._recover_if_unlocked()
+
+    # ------------------------------------------------------------------ create
+    @classmethod
+    def create(cls, path, device):
+        path = Path(path)
+        if os.path.lexists(str(path)):
+            raise FileExistsError(str(path))
+        device_id, block_count = _validate_block_device(device)
+        path.mkdir()
+        try:
+            manifest = {
+                'format': ROLLBACK_FORMAT,
+                'device_id': device_id,
+                'block_count': block_count,
+                'block_size': BLOCK,
+            }
+            (path / ROLLBACK_META).write_text(
+                json.dumps(manifest, sort_keys=True) + '\n')
+            db = sqlite3.connect(str(path / ROLLBACK_DB), timeout=LOCK_TIMEOUT)
+            try:
+                db.execute('PRAGMA busy_timeout=%d'
+                           % int(LOCK_TIMEOUT * 1000))
+                db.executescript(_ROLLBACK_SCHEMA)
+                db.execute("INSERT INTO kv(k, v) VALUES ('epoch', '0')")
+                db.commit()
+            finally:
+                db.close()
+            _fsync_path(path / ROLLBACK_META)
+            _fsync_path(path / ROLLBACK_DB)
+            _fsync_path(path)
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        return cls(path, device)
+
+    # ------------------------------------------------------------------ state
+    def _connect(self):
+        db = sqlite3.connect(self._dbpath, timeout=LOCK_TIMEOUT,
+                             isolation_level=None)
+        db.execute('PRAGMA busy_timeout=%d' % int(LOCK_TIMEOUT * 1000))
+        return db
+
+    def _lock_fd(self):
+        return os.open(str(self.path / ROLLBACK_LOCK),
+                       os.O_RDWR | os.O_CREAT, 0o644)
+
+    def _try_acquire_lock(self):
+        """Acquire the rollback lock without waiting.
+
+        Returns the open fd on success; ``None`` when another rollback holds
+        it.  The caller owns the fd and must unlock/close it.
+        """
+        fd = self._lock_fd()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    @staticmethod
+    def _release_lock(fd):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _recover_if_unlocked(self):
+        fd = self._try_acquire_lock()
+        if fd is None:
+            return
+        try:
+            self._recover_locked()
+        finally:
+            self._release_lock(fd)
+
+    def _undo_path(self, index):
+        return self.path / ('%s%d.bin' % (ROLLBACK_UNDO_PREFIX, index))
+
+    def _sweep_undo_files(self, indices=None):
+        """Remove undo files for ``indices`` (or every undo artifact)."""
+        if indices is None:
+            names = list(self.path.glob(ROLLBACK_UNDO_PREFIX + '*'))
+        else:
+            names = [self._undo_path(index) for index in indices]
+            names.extend(self.path.glob(ROLLBACK_UNDO_PREFIX + '*.tmp'))
+        for path in names:
+            try:
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+    def _recover_locked(self):
+        """Finish the boundary recorded in the rollback table.
+
+        The caller must already hold the rollback lock (or be the constructor
+        that just acquired it).  A pre-publication plan is undone by writing
+        its saved old blocks back to the device; a published plan only needs
+        its bookkeeping removed because every delta block was physically
+        written before the epoch switch.
+        """
+        db = self._connect()
+        try:
+            row = db.execute(
+                'SELECT phase, d_indices FROM rollback WHERE id = 1').fetchone()
+            if row is None:
+                # Orphaned undo files from a plan whose row never committed.
+                self._sweep_undo_files(None)
+                return
+            phase, d_json = row
+            try:
+                d_indices = tuple(json.loads(d_json))
+            except ValueError as exc:
+                raise CorruptBackup('rollback plan has an invalid block list') from exc
+            if phase != ROLLBACK_PHASE_PUBLISHED:
+                for index in d_indices:
+                    undo_path = self._undo_path(index)
+                    try:
+                        old = undo_path.read_bytes()
+                    except FileNotFoundError as exc:
+                        raise CorruptBackup(
+                            'missing undo record for rollback block %d' % index) from exc
+                    if len(old) != BLOCK:
+                        raise CorruptBackup(
+                            'undo record for block %d is not %d bytes'
+                            % (index, BLOCK))
+                    # Idempotent: a write whose call never returned may or may
+                    # not have landed; restoring the fixed old value settles it.
+                    self.device.write_block(index, old)
+            self._sweep_undo_files(d_indices)
+            db.execute('DELETE FROM rollback WHERE id = 1')
+        finally:
+            db.close()
+
+    # ------------------------------------------------------------- public API
+    def epoch(self):
+        db = self._connect()
+        try:
+            row = db.execute("SELECT v FROM kv WHERE k = 'epoch'").fetchone()
+            return int(row[0]) if row is not None else 0
+        finally:
+            db.close()
+
+    def _validate_indices(self, indices):
+        if not isinstance(indices, (list, tuple)):
+            raise ValueError('indices must be a list or tuple')
+        if not 1 <= len(indices) <= MAX_LIVE_BATCH:
+            raise ValueError('indices must contain between 1 and %d indices'
+                             % MAX_LIVE_BATCH)
+        seen = set()
+        for index in indices:
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError('block indices must be integers')
+            if not 0 <= index < self._blocks:
+                raise ValueError('block index %d is out of range' % index)
+            if index in seen:
+                raise ValueError('block indices must be distinct')
+            seen.add(index)
+
+    def _pre_publish_delta(self):
+        """Return the fixed D set while a rollback is unpublished, else None."""
+        db = self._connect()
+        try:
+            row = db.execute(
+                'SELECT phase, d_indices FROM rollback WHERE id = 1').fetchone()
+        finally:
+            db.close()
+        if row is None or row[0] == ROLLBACK_PHASE_PUBLISHED:
+            return None
+        try:
+            return frozenset(json.loads(row[1]))
+        except ValueError as exc:
+            raise CorruptBackup('rollback plan has an invalid block list') from exc
+
+    def read_blocks(self, indices):
+        self._validate_indices(indices)
+        wanted = tuple(indices)
+        # Under a pre-publication rollback every delta block's fixed old value
+        # lives in an immutable undo file; serving those guarantees that one
+        # batch never mixes generations, even mid-write.  If the plan is being
+        # finalized or recovered while we read, its undo files may vanish: at
+        # that point the device already sits at one coherent boundary, so the
+        # whole batch is served from the device instead of mixing sources.
+        overlay = {}
+        delta = self._pre_publish_delta()
+        if delta is not None:
+            try:
+                for index in wanted:
+                    if index in delta:
+                        old = self._undo_path(index).read_bytes()
+                        if len(old) != BLOCK:
+                            raise CorruptBackup(
+                                'undo record for block %d is not %d bytes'
+                                % (index, BLOCK))
+                        overlay[index] = old
+            except FileNotFoundError:
+                overlay = {}
+        values = []
+        for index in wanted:
+            if index in overlay:
+                values.append(overlay[index])
+            else:
+                values.append(bytes(self.device.read_block(index)))
+        return tuple(values)
+
+    def write_block(self, index, data):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError('block index must be an integer')
+        if not 0 <= index < self._blocks:
+            raise ValueError('block index %d is out of range' % index)
+        if isinstance(data, str) or not isinstance(
+                data, (bytes, bytearray, memoryview)):
+            raise ValueError('block data must be bytes')
+        payload = bytes(data)
+        if len(payload) != BLOCK:
+            raise ValueError('block data must be exactly %d bytes' % BLOCK)
+        delta = self._pre_publish_delta()
+        if delta is not None and index in delta:
+            raise RollbackProtected(index)
+        self.device.write_block(index, payload)
+
+    # ------------------------------------------------- rollback protocol only
+    def begin_rollback(self, name, d_indices, old_values, limit_blocks):
+        """Persist the fixed plan and all old D values.
+
+        The undo files are written and fsynced before the plan row commits, so
+        a committed plan always has its complete old-generation overlay.
+        Returns the target (new) epoch.
+        """
+        d_indices = tuple(sorted(int(i) for i in d_indices))
+        target_epoch = self.epoch() + 1
+        for index in d_indices:
+            old = old_values[index]
+            if not isinstance(old, (bytes, bytearray)) or len(old) != BLOCK:
+                raise ValueError('fixed old value for block %d is invalid' % index)
+            tmp = self.path / ('%s%d.tmp' % (ROLLBACK_UNDO_PREFIX, index))
+            final = self._undo_path(index)
+            tmp.write_bytes(bytes(old))
+            _fsync_path(tmp)
+            os.replace(str(tmp), str(final))
+        _fsync_path(self.path)
+
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM rollback WHERE id = 1').fetchone():
+                db.execute('ROLLBACK')
+                raise ArchiveBusy('a rollback plan already exists for this volume')
+            db.execute(
+                'INSERT INTO rollback (id, owner_pid, owner_start, target_epoch, '
+                'd_indices, phase, limit_blocks, point_name) '
+                'VALUES (1, ?, ?, ?, ?, ?, ?, ?)',
+                (os.getpid(), _proc_start_time(os.getpid()), target_epoch,
+                 json.dumps(list(d_indices)), ROLLBACK_PHASE_PLAN,
+                 limit_blocks, name))
+            db.execute('COMMIT')
+        except BaseException:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+        return target_epoch
+
+    def publish_rollback(self):
+        """Atomically advance the public epoch and mark the plan published."""
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                'SELECT target_epoch FROM rollback WHERE id = 1').fetchone()
+            if row is None:
+                db.execute('ROLLBACK')
+                raise ArchiveBusy('no rollback plan to publish')
+            target_epoch = int(row[0])
+            db.execute("UPDATE kv SET v = ? WHERE k = 'epoch'",
+                       (str(target_epoch),))
+            db.execute('UPDATE rollback SET phase = ? WHERE id = 1',
+                       (ROLLBACK_PHASE_PUBLISHED,))
+            db.execute('COMMIT')
+            return target_epoch
+        except BaseException:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+    def clear_rollback(self):
+        """Remove a fully published plan and its undo overlay files."""
+        db = self._connect()
+        try:
+            row = db.execute(
+                'SELECT d_indices FROM rollback WHERE id = 1').fetchone()
+            if row is not None:
+                try:
+                    d_indices = tuple(json.loads(row[0]))
+                except ValueError:
+                    d_indices = ()
+                self._sweep_undo_files(d_indices)
+                db.execute('DELETE FROM rollback WHERE id = 1')
+            else:
+                self._sweep_undo_files(None)
+        finally:
+            db.close()
+
+    # --------------------------------------------------------------- accounting
+    def storage_bytes(self):
+        """Total ``st_size`` of regular files in the state directory.
+
+        Each hard-linked inode is counted once; sidecars and leftover
+        temporary/undo files are included.
+        """
+        seen = set()
+        total = 0
+        for current, _dirs, names in os.walk(self.path):
+            for name in names:
+                path = os.path.join(current, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += st.st_size
+        return total
+
+
 class Archive:
     def __init__(self, path, capture_limit=None):
         self.path = Path(path)
@@ -927,6 +1398,126 @@ class Archive:
                 on_progress(index + 1, total)
         image = b''.join(chunks)
         return self.capture_image(name, image, parent=parent)
+
+    # ------------------------------------------------------------- rollback
+    def _verified_point_image(self, name):
+        """Materialize ``name`` with the same whole-chain verification as
+        ``restore`` (unknown point -> KeyError, corrupt chain -> CorruptBackup).
+        """
+        state = self._current_state()
+        if state is None:
+            db = _connect_legacy(self.path)
+            try:
+                db.execute('BEGIN')
+                if db.execute('SELECT 1 FROM point WHERE name=?',
+                              (name,)).fetchone() is None:
+                    raise KeyError(name)
+                return self._materialize(db, name)
+            finally:
+                db.close()
+        catalog = state.catalog
+        db = _connect_managed(catalog)
+        try:
+            db.execute('BEGIN')
+            if db.execute('SELECT 1 FROM point WHERE name=?',
+                          (name,)).fetchone() is None:
+                raise KeyError(name)
+            return self._materialize(db, name)
+        finally:
+            db.close()
+
+    def rollback_live(self, name, volume, *, delta_limit_blocks, phase_hook=None):
+        """Roll the delta blocks of an online :class:`RollbackVolume` back to
+        the verified restore point ``name`` (legacy or managed archive).
+
+        The target point and its entire parent chain are verified exactly like
+        ``restore`` and the reconstructed length must equal the device size
+        (``block_count * 4096``).  The difference set ``D`` is fixed from one
+        full logical read of the volume; ``|D| > delta_limit_blocks`` raises
+        :class:`RollbackTooLarge` before any state or device write.  An empty
+        ``D`` returns ``0`` without an epoch change or hook call.
+
+        The rollback holds the volume's rollback lock for the whole call, so a
+        concurrent second rollback raises :class:`ArchiveBusy`.  From ``D``
+        fixation until publication, ordinary writes to ``D`` raise
+        :class:`RollbackProtected`; writes outside ``D`` proceed and are never
+        touched by the rollback.  All ``D`` device blocks are written with
+        their fixed old values preserved as undo files, then the epoch
+        switches atomically (the single generation boundary); the
+        ``published`` hook runs only after that commit.  After publication the
+        rollback performs no device writes, so confirmed ordinary writes to
+        ``D`` (including a retried protected write) survive.  A failure or
+        process exit leaves the boundary durable; reopening the volume
+        reconciles it.  Returns ``|D|`` on success.
+        """
+        if not isinstance(volume, RollbackVolume):
+            raise ValueError('volume must be an already-opened RollbackVolume')
+        if not isinstance(name, str) or not name:
+            raise ValueError('point requires an ID')
+        if isinstance(delta_limit_blocks, bool) \
+                or not isinstance(delta_limit_blocks, int):
+            raise ValueError('delta_limit_blocks must be an integer')
+        if not 0 <= delta_limit_blocks <= MAX_ROLLBACK_LIMIT:
+            raise ValueError('delta_limit_blocks must be between 0 and %d'
+                             % MAX_ROLLBACK_LIMIT)
+        if phase_hook is not None and not callable(phase_hook):
+            raise ValueError('phase_hook must be callable')
+
+        lock_fd = volume._try_acquire_lock()
+        if lock_fd is None:
+            raise ArchiveBusy('another rollback is active for this volume')
+        try:
+            # Reconcile a boundary left by an earlier failed/killed attempt
+            # before starting a new one.  The lock is held by this call.
+            volume._recover_locked()
+
+            approved = self._verified_point_image(name)
+            expected_len = volume.block_count * BLOCK
+            if len(approved) != expected_len:
+                raise ValueError(
+                    'archive point %r has length %d but the device has %d '
+                    'blocks (%d bytes); lengths must match exactly'
+                    % (name, len(approved), volume.block_count, expected_len))
+
+            # Fix the logical view at one point: every block is read through
+            # the volume (which is the only sanctioned device front end).
+            current = []
+            for start in range(0, volume.block_count, MAX_LIVE_BATCH):
+                stop = min(start + MAX_LIVE_BATCH, volume.block_count)
+                current.extend(volume.read_blocks(list(range(start, stop))))
+
+            d_indices = []
+            for index, value in enumerate(current):
+                wanted = approved[index * BLOCK:(index + 1) * BLOCK]
+                if value != wanted:
+                    d_indices.append(index)
+
+            if len(d_indices) > delta_limit_blocks:
+                raise RollbackTooLarge(len(d_indices), delta_limit_blocks)
+            if not d_indices:
+                return 0
+
+            old_values = {index: current[index] for index in d_indices}
+            volume.begin_rollback(name, d_indices, old_values,
+                                   delta_limit_blocks)
+            if phase_hook is not None:
+                phase_hook('prepared')
+
+            # Apply the approved values to the device.  Until publication the
+            # read path serves the saved old values for these blocks, so the
+            # public generation stays coherent throughout the block-by-block
+            # physical write.
+            for index in d_indices:
+                volume.device.write_block(
+                    index, approved[index * BLOCK:(index + 1) * BLOCK])
+
+            volume.publish_rollback()
+            if phase_hook is not None:
+                phase_hook('published')
+            volume.clear_rollback()
+            return len(d_indices)
+        finally:
+            RollbackVolume._release_lock(lock_fd)
 
     # --------------------------------------------------------------- restore
     def restore(self, name, target, *, on_snapshot=None):

@@ -285,6 +285,157 @@ restore verification, and a SIGKILL recovery) lives in `live_demo.py`; the
 scripted acceptance (including a second process that writes while the backup's
 callback is paused) lives in `test_live.py`.
 
+## Online block-device rollback: switching a serving volume in one generation
+
+`RollbackVolume` fronts a caller-supplied local block device (any object with a
+stable non-empty UTF-8 `device_id` of 1..128 bytes, an integer `block_count` of
+1..4096, and whole-block `read_block(index)` / `write_block(index, data)`
+methods; every block is exactly 4096 bytes). The device is fixed-length and is
+never rewritten by `create`:
+
+```python
+from archive import RollbackVolume
+
+volume = RollbackVolume.create('/srv/rollback/state', device)  # dir must not exist
+volume = RollbackVolume('/srv/rollback/state', device)        # reopen; identity + count checked
+```
+
+The state directory is dedicated to the volume and lives **outside** the
+device. Reopening a missing directory raises `FileNotFoundError`; reopening with
+a different `device_id` or `block_count` raises `ValueError`; `create` on an
+existing path raises `FileExistsError`. Different processes may open their own
+objects against the same device and directory.
+
+`read_blocks(indices)` takes 1..16 distinct integer indices in a list or tuple
+(booleans and out-of-range/duplicate values are `ValueError`) and returns the
+blocks in request order as one logical view. `write_block(index, data)` commits
+one whole 4096-byte block through the device; a successful write is durable
+after the call returns and survives reopen, and the same write may be retried
+as an ordinary overwrite. `epoch()` starts at `0`; it increments by one after
+each rollback publication and never changes for ordinary writes. At most one
+rollback may run per state directory (a concurrent second one raises
+`ArchiveBusy`, serialized with an `flock`), alongside the serving business
+processes.
+
+`Archive.rollback_live(name, volume, *, delta_limit_blocks, phase_hook=None)`
+verifies `name` with the same target lookup and full parent-chain reconstruction
+as `restore` on both legacy and managed archives (`KeyError` for a missing
+point, `CorruptBackup` for a damaged chain), and requires the point length to
+equal `block_count * 4096` exactly (`ValueError` otherwise). All verification
+happens before any device write. The difference set `D` is fixed from one full
+logical read of the volume. If `|D| > delta_limit_blocks` (an integer 0..64,
+booleans rejected) it raises `RollbackTooLarge` carrying
+`required_blocks` and `limit_blocks` without changing the volume or writing the
+device; equality fits. An empty `D` returns `0`, changes no epoch and calls
+neither hook. Otherwise the return value is `|D|`.
+
+The protocol is generation-safe with per-block device writes and no device
+transaction:
+
+1. The fixed old values of every block in `D` are written as immutable
+   `undo-<index>.bin` files in the state directory and the rollback plan
+   (with `D`, target epoch and owner) commits in SQLite. The `prepared` hook
+   then runs while the public epoch is still the old one.
+2. From fixation until publication, a business write to a block in `D` raises
+   `RollbackProtected` with `.index` set to the requested block and leaves the
+   value unchanged; writes outside `D` succeed and are never touched by the
+   rollback (so a confirmed block-4 write survives even if it no longer matches
+   the archive). Observers reading during this window are served the saved old
+   values for `D` from the undo files, so a batch can never mix halves of two
+   generations — including the moment the rollback's first device write has
+   landed but its write call has not returned.
+3. The rollback writes every `D` block to the archive's approved value, then
+   commits the epoch increment and the `published` phase in one SQLite
+   transaction. The `published` hook runs only after that new generation is
+   durably visible. After publication the rollback performs **no** device
+   writes: a retried write to a `D` block (for example the request rejected at
+   `prepared`) succeeds as an ordinary overwrite and is never overwritten by
+   leftover rollback work.
+
+The state directory grows by at most
+`96 KiB + (delta_limit_blocks + 2) * 4096` bytes of regular-file `st_size`
+(growth measured from the post-`create` total, inode-deduplicated, including
+sidecars and leftover temporaries) at every observation point from `prepared`
+through the device-write pause and reopen recovery; the device's fixed capacity
+is not counted. Only the `D` undo blocks (at most `delta_limit_blocks`) plus a
+small SQLite bookkeeping file are stored — never a second full volume and never
+anything written back into the archive.
+
+If the rollback process is `SIGKILL`ed, the device and filesystem remain the
+fault domain. A new `RollbackVolume(path, device)` acquires the rollback lock,
+finds the durable boundary and reconciles it automatically: an unpublished plan
+is undone by writing the saved old `D` values back (restoring the old epoch and
+every confirmed non-`D` write), while a published plan is finalized without
+touching the device (the new epoch and all confirmed writes — including
+post-publication writes to `D` — are already on the device). The epoch after
+reopen equals the last publicly observed epoch; raw device blocks then match
+volume reads byte-for-byte and business writes continue. The archive may be
+moved away for this recovery: all recovery data is in the device and the state
+directory. A callback or device I/O error propagates to the caller with the
+boundary preserved; confirm the boundary with `epoch()` and reopen to finish.
+
+### Minimal runnable example: a fixed-length regular file as the device
+
+```python
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, '/path/to/project')
+from archive import Archive, RollbackVolume, BLOCK
+
+class FileDevice:
+    """A regular file holding exactly block_count whole 4096-byte blocks."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.device_id = 'my-fixed-file'                 # stable for every open
+        self.block_count = self.path.stat().st_size // BLOCK
+        self._fd = os.open(str(self.path), os.O_RDWR)
+    def read_block(self, index):
+        return os.pread(self._fd, BLOCK, index * BLOCK)
+    def write_block(self, index, data):
+        os.pwrite(self._fd, data, index * BLOCK)
+        os.fsync(self._fd)                            # return == persisted
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    # Eight distinct deterministic 4 KiB blocks.
+    blocks = [bytes(((k * 31 + b * 7) % 251 + 1) for b in range(BLOCK))
+              for k in range(8)]
+    (root / 'device.bin').write_bytes(b''.join(blocks))
+
+    state = root / 'rollback-state'                  # dedicated state directory
+    volume = RollbackVolume.create(state, FileDevice(root / 'device.bin'))
+    assert volume.epoch() == 0
+
+    archive = Archive(root / 'archive.db')
+    (root / 'base.bin').write_bytes(b''.join(blocks))
+    archive.capture('base', root / 'base.bin')        # healthy parent point
+
+    approved = bytearray(b''.join(blocks))
+    approved[1 * BLOCK:2 * BLOCK] = bytes([0xA1]) * BLOCK   # only blocks 1, 3
+    approved[3 * BLOCK:4 * BLOCK] = bytes([0xA3]) * BLOCK
+    (root / 'approved.bin').write_bytes(bytes(approved))
+    archive.capture('approved', root / 'approved.bin', parent='base')
+
+    changed = archive.rollback_live(
+        'approved', volume, delta_limit_blocks=2,
+        phase_hook=lambda phase: print('phase:', phase, 'epoch:', volume.epoch()))
+    print('rolled back blocks:', changed, 'epoch:', volume.epoch())  # 2, 1
+
+    # The rollback process has exited (or this is a fresh process): reopen and
+    # confirm the generation before continuing to serve.
+    volume = RollbackVolume(state, FileDevice(root / 'device.bin'))
+    print('reopened epoch:', volume.epoch())          # 1
+    print('block 1:', volume.read_blocks([1])[0][0],  # 0xa1
+          'block 3:', volume.read_blocks([3])[0][0])  # 0xa3
+    volume.write_block(5, bytes([0x55]) * BLOCK)     # ordinary service continues
+```
+
+For the pause/reject/retry choreography (writes at `prepared`,
+`RollbackProtected`, retry at `published`), the SIGKILL-with-pipe barrier and
+archive removal, the corrupt-parent `CorruptBackup` check and the state-directory
+growth audit, run `python3 -u -B -I test_rollback.py`; the in-process walkthrough
+is `rollback_demo.py` and the fast contract tests are `test_rollback_unit.py`.
+
 ## Running the tests and demos
 
 ```sh
@@ -299,6 +450,9 @@ python3 -u -B -I test_kill.py      # SIGKILL fault-domain checks
 python3 -u -B -I test_limits.py    # 128-point and two-restore ceilings
 python3 -u -B -I test_live.py      # online capture acceptance (incl. SIGKILL)
 python3 -u -B -I live_demo.py      # live write admission walkthrough
+python3 -u -B -I test_rollback.py  # block-device rollback acceptance (refusal/retry/SIGKILL)
+python3 -B -m unittest test_rollback_unit -v  # rollback contract and recovery unit tests
+python3 -u -B -I rollback_demo.py  # minimal file-device rollback walkthrough
 ```
 
 Original demo output:
