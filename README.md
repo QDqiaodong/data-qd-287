@@ -436,6 +436,156 @@ archive removal, the corrupt-parent `CorruptBackup` check and the state-director
 growth audit, run `python3 -u -B -I test_rollback.py`; the in-process walkthrough
 is `rollback_demo.py` and the fast contract tests are `test_rollback_unit.py`.
 
+## Disaster-recovery volumes: serving a restore point before the copy finishes
+
+When the recovery site holds only the **trusted checksum manifest** of a
+restore point and the link back to the source is too slow to wait for a full
+volume copy, `RecoveryVolume` brings up a writable volume immediately:
+business reads fetch cold blocks from the origin on demand, guest writes are
+acknowledged at once, and a background hydration moves the remaining blocks
+into the local device one by one.
+
+`Archive.recovery_manifest(name)` verifies the point and its whole parent
+chain through the same directory view as `restore` (unknown point →
+`KeyError`, damaged chain → `CorruptBackup`, legacy and managed archives
+alike) and returns `(image_sha256, block_sha256s)` — the whole-image SHA-256
+plus one SHA-256 per 4096-byte block, all lowercase hex. Only images of
+1..4096 complete blocks are accepted; any other length raises `ValueError`.
+Hand the pair to the recovery site over a trusted channel; the remote blocks
+themselves arrive through a separate, fallible read interface.
+
+```python
+from archive import RecoveryVolume
+
+volume = RecoveryVolume.create('/srv/recovery/state', device, manifest)
+volume = RecoveryVolume('/srv/recovery/state', device)   # reopen; identity + slots checked
+```
+
+The device is caller-supplied: a stable non-empty UTF-8 `device_id` of 1..128
+bytes, an integer `slot_count` equal to the manifest block count **plus one**,
+and whole-slot `read_slot(index)` / `write_slot(index, data)` methods (every
+slot is exactly 4096 bytes; a slot write is atomic and durable once the call
+returns). `create` requires a not-yet-existing state directory
+(`FileExistsError` otherwise), only binds the device, and starts every logical
+block cold; reopening a missing directory raises `FileNotFoundError`, and a
+mismatched `device_id` or `slot_count` raises `ValueError` (booleans are not
+slot counts or block numbers). All persistent payload lives in the device
+slots — the state directory holds only the manifest and small SQLite
+bookkeeping, growing at most `128 KiB + 64 * block_count` bytes from its
+post-`create` total. Which logical block owns which physical slot is the
+volume's own bookkeeping; business only touches the volume.
+
+- `read_block(index, *, read_origin=None) -> bytes`: a local block (hydrated
+  or guest-written, even where it differs from the manifest) is served from
+  its slot with zero origin calls. A cold block is fetched via
+  `read_origin(index)` and delivered only after its length and SHA-256 match
+  the manifest; the block stays cold afterwards. Without a read interface a
+  cold read raises `RecoveryUnavailable` with `reason='origin_required'`; a
+  short read, equal-length wrong bytes, or an `OSError` from the callback
+  raise it with `reason='origin_unusable'` (both carry `index`); any other
+  callback exception propagates unchanged.
+- `write_block(index, data) -> None`: `data` must be one complete 4096-byte
+  block. A confirmed write is durable, replaces the manifest content for that
+  block, releases its origin dependency, and survives reopen; an identical
+  retry is an ordinary overwrite. The origin is never called.
+- `hydrate(index, *, read_origin=None) -> bool`: copies one cold block off
+  the origin with the same validation and errors as a cold read, returning
+  `True` once the block is verified and durably local. An already-local block
+  returns `False` with zero origin calls. A concurrent second hydration
+  raises `ArchiveBusy`. If a guest write of the same block is confirmed while
+  the hydration's origin read or device write is in flight, the guest value
+  keeps final authority and the hydration returns `False` (its staged copy is
+  discarded). Device errors are reported to the caller; confirmed guest
+  blocks stay usable.
+- `detach() -> None`: succeeds only once every block is verifiably hydrated
+  or durably guest-overwritten; otherwise it raises `RecoveryIncomplete`
+  whose `missing` is the ascending tuple of blocks still depending on the
+  origin at that moment. After success the source may be physically removed —
+  the current and reopened instances read and write everything locally. A
+  temporarily failing origin read may simply be retried with the same block
+  number.
+
+The fault domain is the background hydration process exiting; the device and
+the state directory survive. If a hydration's device write is in flight, kill
+the process running it (and its control process, if any) and continue with a
+new instance: reopening preserves every confirmed guest block and completed
+hydration, and reconciles the interrupted one — a staged slot whose content
+hashes to the manifest digest is adopted as local without re-reading the
+origin, while an unwritten or unverifiable slot keeps the block cold so it
+can never unlock `detach`. A hydration still running in another process is
+never mistaken for a dead one.
+
+### Minimal runnable example: a plain file as the recovery device
+
+```python
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, '/path/to/project')
+from archive import (Archive, BLOCK, RecoveryVolume,
+                     RecoveryIncomplete, RecoveryUnavailable)
+
+class FileSlotDevice:
+    """A regular file holding exactly slot_count whole 4096-byte slots."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.device_id = 'my-recovery-file'            # stable for every open
+        self.slot_count = self.path.stat().st_size // BLOCK
+        self._fd = os.open(str(self.path), os.O_RDWR)
+    def read_slot(self, index):
+        return os.pread(self._fd, BLOCK, index * BLOCK)
+    def write_slot(self, index, data):
+        os.pwrite(self._fd, bytes(data), index * BLOCK)
+        os.fsync(self._fd)                            # return == persisted
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    blocks = [bytes(((k * 31 + b * 7) % 251 + 1) for b in range(BLOCK))
+              for k in range(8)]
+    image = b''.join(blocks)
+    (root / 'source.bin').write_bytes(image)
+    archive = Archive(root / 'archive.db')
+    archive.capture('launch', root / 'source.bin')
+    manifest = archive.recovery_manifest('launch')     # trusted channel
+
+    (root / 'device.bin').write_bytes(bytes(BLOCK * 9))  # blocks + 1 slots
+    volume = RecoveryVolume.create(root / 'state',
+                                   FileSlotDevice(root / 'device.bin'),
+                                   manifest)
+
+    def read_origin(index):           # the slow link back to the source
+        return image[index * BLOCK:(index + 1) * BLOCK]
+
+    volume.read_block(0, read_origin=read_origin)      # cold read via origin
+    try:
+        volume.read_block(1)                           # no interface given
+    except RecoveryUnavailable as exc:
+        print(exc.reason, exc.index)  # 'origin_required' — pass read_origin
+    # An origin_unusable failure (short read, wrong bytes, OSError) means the
+    # link or the remote copy is broken: fix it and retry the same call — the
+    # block simply stays cold until a read, hydration or guest write succeeds.
+
+    volume.write_block(4, bytes([0x44]) * BLOCK)       # guest overwrite
+    for index in range(8):            # background hydration, one block each
+        volume.hydrate(index, read_origin=read_origin)
+
+    try:
+        volume.detach()
+    except RecoveryIncomplete as exc:
+        print('still missing:', exc.missing)  # hydrate/overwrite these first
+    # detach() returned: every block is local, so the source connection (and
+    # the archive) may be removed; reopened volumes keep serving and writing.
+    reopened = RecoveryVolume(root / 'state', FileSlotDevice(root / 'device.bin'))
+    assert reopened.read_block(4) == bytes([0x44]) * BLOCK
+```
+
+A runnable walkthrough lives in `recovery_demo.py`. For the mandated
+scenarios — the corrupt-origin rejection with the live `missing` list, the
+guest write confirmed while a background device write is paused (the guest
+value keeps final authority), the SIGKILLed hydration adopted from its
+verifiable slot, and the block-by-block check after the archive and source
+files are removed — run `python3 -u -B -I test_recovery.py`; the fast
+contract tests are `test_recovery_unit.py`.
+
 ## Running the tests and demos
 
 ```sh
@@ -453,6 +603,9 @@ python3 -u -B -I live_demo.py      # live write admission walkthrough
 python3 -u -B -I test_rollback.py  # block-device rollback acceptance (refusal/retry/SIGKILL)
 python3 -B -m unittest test_rollback_unit -v  # rollback contract and recovery unit tests
 python3 -u -B -I rollback_demo.py  # minimal file-device rollback walkthrough
+python3 -u -B -I test_recovery.py  # disaster-recovery volume acceptance (pause/SIGKILL/detach)
+python3 -B -m unittest test_recovery_unit -v  # recovery manifest and volume contract tests
+python3 -u -B -I recovery_demo.py  # minimal file-device recovery walkthrough
 ```
 
 Original demo output:

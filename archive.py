@@ -70,6 +70,20 @@ ROLLBACK_PHASE_PLAN = 'plan'
 ROLLBACK_PHASE_WRITING = 'writing'
 ROLLBACK_PHASE_PUBLISHED = 'published'
 
+# Disaster-recovery volume limits and state layout (all state lives in the
+# dedicated directory handed to RecoveryVolume; every payload byte lives in
+# the caller-supplied device slots).
+RECOVERY_FORMAT = 1
+RECOVERY_MAX_BLOCKS = 4096
+RECOVERY_DEVICE_ID_MAX_BYTES = MAX_NAME_BYTES
+RECOVERY_META = 'RECOVERY.json'
+RECOVERY_DB = 'recovery.db'
+RECOVERY_LOCK = 'hydrate.lock'
+# State-directory growth budget measured from the post-`create` total:
+# 128 KiB + 64 bytes per manifest block.
+RECOVERY_GROWTH_BASE = 128 * 1024
+RECOVERY_GROWTH_PER_BLOCK = 64
+
 CATALOG = 'catalog.db'
 SIDECARS = ('', '-wal', '-shm')
 GEN = 'GEN'
@@ -169,6 +183,38 @@ class RollbackProtected(Exception):
         super().__init__('block %d is protected while the rollback is unpublished'
                          % index)
         self.index = index
+
+
+class RecoveryUnavailable(Exception):
+    """A cold block could not be obtained from the recovery origin.
+
+    ``reason`` is ``origin_required`` (the block is still served by the origin
+    but no read interface was supplied) or ``origin_unusable`` (the interface
+    raised ``OSError``, returned a short/over-long block, or returned bytes
+    whose SHA-256 does not match the trusted manifest).  ``index`` is the
+    requested block number.
+    """
+
+    def __init__(self, reason, index):
+        super().__init__('recovery origin cannot serve block %d: %s'
+                         % (index, reason))
+        self.reason = reason
+        self.index = index
+
+
+class RecoveryIncomplete(Exception):
+    """``detach`` was requested while blocks still depend on the origin.
+
+    ``missing`` is the ascending tuple of block numbers that were neither
+    verifiably hydrated nor durably overwritten by the guest at the time of
+    the call.  The volume is unchanged; retry after hydrating or overwriting
+    those blocks.
+    """
+
+    def __init__(self, missing):
+        super().__init__('recovery incomplete: %d block(s) still depend on '
+                         'the origin' % len(missing))
+        self.missing = missing
 
 
 def reserve_for(image_bytes):
@@ -1082,6 +1128,515 @@ class RollbackVolume:
         return total
 
 
+def _validate_recovery_manifest(manifest):
+    """Validate the trusted ``(image_sha256, block_sha256s)`` pair."""
+    if not isinstance(manifest, (tuple, list)) or len(manifest) != 2:
+        raise ValueError('manifest must be a (image_sha256, block_digests) pair')
+    image_digest, block_digests = manifest
+    if not isinstance(image_digest, str) or not _HEX64.fullmatch(image_digest):
+        raise ValueError('manifest image digest must be 64 lowercase hex chars')
+    if not isinstance(block_digests, (tuple, list)):
+        raise ValueError('manifest block digests must be a tuple or list')
+    if not 1 <= len(block_digests) <= RECOVERY_MAX_BLOCKS:
+        raise ValueError('manifest must cover between 1 and %d blocks'
+                         % RECOVERY_MAX_BLOCKS)
+    for digest in block_digests:
+        if not isinstance(digest, str) or not _HEX64.fullmatch(digest):
+            raise ValueError('manifest block digests must be 64 lowercase hex '
+                             'chars')
+    return image_digest, tuple(block_digests)
+
+
+def _validate_recovery_device(device, block_count):
+    """Validate the caller-supplied slot device identity and geometry."""
+    device_id = getattr(device, 'device_id', None)
+    if not isinstance(device_id, str) or not device_id:
+        raise ValueError('device_id must be a non-empty UTF-8 string')
+    if not 1 <= len(device_id.encode('utf-8')) <= RECOVERY_DEVICE_ID_MAX_BYTES:
+        raise ValueError('device_id must be 1..%d UTF-8 bytes'
+                         % RECOVERY_DEVICE_ID_MAX_BYTES)
+    slot_count = getattr(device, 'slot_count', None)
+    if isinstance(slot_count, bool) or not isinstance(slot_count, int):
+        raise ValueError('slot_count must be an integer')
+    if slot_count != block_count + 1:
+        raise ValueError('slot_count must be the manifest block count plus one '
+                         '(%d)' % (block_count + 1))
+    if not callable(getattr(device, 'read_slot', None)) \
+            or not callable(getattr(device, 'write_slot', None)):
+        raise ValueError('device must provide read_slot(index) and '
+                         'write_slot(index, data)')
+    return device_id, slot_count
+
+
+_RECOVERY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS mapping (
+    block INTEGER PRIMARY KEY,
+    slot INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staging (
+    slot INTEGER PRIMARY KEY,
+    block INTEGER NOT NULL,
+    owner_pid INTEGER NOT NULL,
+    owner_start TEXT
+);
+"""
+
+
+class RecoveryVolume:
+    """A writable disaster-recovery volume that serves a restore point while
+    its blocks are still being copied off a slow origin.
+
+    ``manifest`` is the trusted ``(image_sha256, block_sha256s)`` pair obtained
+    from :meth:`Archive.recovery_manifest` over a trusted channel.  The device
+    is supplied by the caller and exposes ``device_id``, ``slot_count`` (the
+    manifest block count plus one), and whole-slot ``read_slot(index)`` /
+    ``write_slot(index, data)`` methods; every slot is exactly 4096 bytes and
+    slot writes take effect atomically and durably.  All persistent image
+    payload lives in the device slots; the dedicated state directory at
+    ``path`` holds only the manifest and small SQLite bookkeeping (which
+    logical block currently owns which slot, plus at most one in-flight
+    hydration record).
+
+    A logical block is either *cold* (still owned by the origin) or *local*
+    (verifiably hydrated or durably overwritten by the guest).  Local blocks
+    are served from their device slot with zero origin calls; cold blocks are
+    read through the caller's ``read_origin`` and verified against the
+    manifest before delivery.  Logical-to-slot placement is decided by the
+    volume: a hydration stages its verified block into a free slot and
+    publishes the mapping in one SQLite commit, so a guest write confirmed
+    while the background device write is paused keeps final authority.  At
+    most one hydration runs per volume (a concurrent second one raises
+    :class:`ArchiveBusy`); guest writes and reads never wait for it.
+
+    The fault domain is the background hydration process exiting.  A killed
+    hydration leaves a durable staging record; a new ``RecoveryVolume`` on the
+    same directory reconciles it without touching still-running owners: the
+    staged slot is re-read and, only if its content hashes to the manifest
+    digest, the block is adopted as local (no origin re-read); otherwise the
+    slot returns to the free pool and the block stays cold, so it can never
+    unlock :meth:`detach`.  State-directory growth from the post-``create``
+    total stays within ``128 KiB + 64 * block_count`` bytes.
+    """
+
+    def __init__(self, path, device):
+        self.path = Path(path)
+        if not self.path.is_dir():
+            raise FileNotFoundError(str(self.path))
+        meta_path = self.path / RECOVERY_META
+        try:
+            meta = json.loads(meta_path.read_text())
+        except FileNotFoundError:
+            raise FileNotFoundError(str(meta_path)) from None
+        except (OSError, ValueError) as exc:
+            raise CorruptBackup('recovery volume manifest is unreadable') from exc
+        if not isinstance(meta, dict) or meta.get('format') != RECOVERY_FORMAT:
+            raise CorruptBackup('recovery volume manifest has an unknown format')
+        block_digests = meta.get('blocks')
+        if not isinstance(block_digests, list) or not block_digests:
+            raise CorruptBackup('recovery volume manifest has no block digests')
+        block_count = len(block_digests)
+        if meta.get('slot_count') != block_count + 1:
+            raise CorruptBackup('recovery volume manifest is inconsistent')
+        device_id, slot_count = _validate_recovery_device(device, block_count)
+        if device_id != meta.get('device_id') or slot_count != meta['slot_count']:
+            raise ValueError('device identity or slot count does not match '
+                             'the recovery volume state')
+        self.device = device
+        self.block_count = block_count
+        self.slot_count = slot_count
+        self._device_id = device_id
+        self._image_digest = meta.get('image_sha256')
+        self._block_digests = tuple(block_digests)
+        self._dbpath = str(self.path / RECOVERY_DB)
+        if not os.path.isfile(self._dbpath):
+            raise FileNotFoundError(str(self._dbpath))
+        # Reconcile hydration records whose owner process is gone.  Records
+        # with a live owner belong to a still-running hydration and are left
+        # untouched.
+        self._recover_staging()
+
+    # ------------------------------------------------------------------ create
+    @classmethod
+    def create(cls, path, device, manifest):
+        path = Path(path)
+        if os.path.lexists(str(path)):
+            raise FileExistsError(str(path))
+        image_digest, block_digests = _validate_recovery_manifest(manifest)
+        device_id, slot_count = _validate_recovery_device(
+            device, len(block_digests))
+        path.mkdir()
+        try:
+            meta = {
+                'format': RECOVERY_FORMAT,
+                'device_id': device_id,
+                'slot_count': slot_count,
+                'block_size': BLOCK,
+                'image_sha256': image_digest,
+                'blocks': list(block_digests),
+            }
+            (path / RECOVERY_META).write_text(
+                json.dumps(meta, sort_keys=True) + '\n')
+            db = sqlite3.connect(str(path / RECOVERY_DB), timeout=LOCK_TIMEOUT)
+            try:
+                db.execute('PRAGMA busy_timeout=%d'
+                           % int(LOCK_TIMEOUT * 1000))
+                db.executescript(_RECOVERY_SCHEMA)
+                db.commit()
+            finally:
+                db.close()
+            _fsync_path(path / RECOVERY_META)
+            _fsync_path(path / RECOVERY_DB)
+            _fsync_path(path)
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        return cls(path, device)
+
+    # ------------------------------------------------------------------ state
+    def _connect(self):
+        db = sqlite3.connect(self._dbpath, timeout=LOCK_TIMEOUT,
+                             isolation_level=None)
+        db.execute('PRAGMA busy_timeout=%d' % int(LOCK_TIMEOUT * 1000))
+        return db
+
+    def _hydrate_lock_fd(self):
+        return os.open(str(self.path / RECOVERY_LOCK),
+                       os.O_RDWR | os.O_CREAT, 0o644)
+
+    def _try_acquire_hydrate_lock(self):
+        """Acquire the single hydration lock without waiting.
+
+        Returns the open fd on success; ``None`` while another hydration holds
+        it.  The caller owns the fd and must unlock/close it.
+        """
+        fd = self._hydrate_lock_fd()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    @staticmethod
+    def _release_hydrate_lock(fd):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _local_slot(self, index):
+        """Physical slot of a local block, or ``None`` while it is cold."""
+        db = self._connect()
+        try:
+            row = db.execute('SELECT slot FROM mapping WHERE block=?',
+                             (index,)).fetchone()
+            return None if row is None else row[0]
+        finally:
+            db.close()
+
+    def _allocate_slot(self, db):
+        """Smallest slot neither mapped nor staged (inside BEGIN IMMEDIATE)."""
+        used = {row[0] for row in db.execute('SELECT slot FROM mapping')}
+        used.update(row[0] for row in db.execute('SELECT slot FROM staging'))
+        for slot in range(self.slot_count):
+            if slot not in used:
+                return slot
+        # Unreachable by construction: local blocks plus the single staged
+        # slot never exceed the manifest block count, and the device has one
+        # slot more than that.
+        raise CorruptBackup('recovery volume has no free device slot')
+
+    def _drop_staging(self, slot):
+        """Best-effort removal of our own staging record after a failure."""
+        db = self._connect()
+        try:
+            db.execute('DELETE FROM staging WHERE slot=?', (slot,))
+        finally:
+            db.close()
+
+    def _recover_staging(self):
+        """Reconcile staging records left behind by dead hydration processes.
+
+        A record whose owner is still alive belongs to a running hydration and
+        is left alone.  For a dead owner the staged slot is re-read: only when
+        its content hashes to the manifest digest is the block adopted as
+        local (the interrupted device write had fully landed); otherwise the
+        slot returns to the free pool and the block stays cold, so an
+        unverifiable hydration never unlocks detach.  The reconciliation is
+        idempotent and serialized with concurrent recoveries in SQLite.
+        """
+        db = self._connect()
+        try:
+            rows = list(db.execute(
+                'SELECT slot, block, owner_pid, owner_start FROM staging'))
+        finally:
+            db.close()
+        for slot, block, pid, start in rows:
+            try:
+                start_time = None if start is None else int(start)
+            except (TypeError, ValueError):
+                start_time = None
+            if _live_owner_alive(pid, start_time):
+                continue
+            verified = False
+            if isinstance(block, int) and 0 <= block < self.block_count \
+                    and isinstance(slot, int) and 0 <= slot < self.slot_count:
+                try:
+                    data = bytes(self.device.read_slot(slot))
+                    verified = len(data) == BLOCK and \
+                        hashlib.sha256(data).hexdigest() \
+                        == self._block_digests[block]
+                except OSError:
+                    verified = False
+            db = self._connect()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                gone = db.execute('SELECT 1 FROM staging WHERE slot=?',
+                                  (slot,)).fetchone() is None
+                mapped = db.execute('SELECT 1 FROM mapping WHERE block=?',
+                                    (block,)).fetchone() is not None
+                if not gone:
+                    if mapped or verified:
+                        if not mapped:
+                            db.execute(
+                                'INSERT INTO mapping(block, slot) VALUES (?,?)',
+                                (block, slot))
+                        db.execute('DELETE FROM staging WHERE slot=?', (slot,))
+                    else:
+                        # Content never landed or cannot be verified: the
+                        # block stays cold and the slot becomes free again.
+                        db.execute('DELETE FROM staging WHERE slot=?', (slot,))
+                db.execute('COMMIT')
+            except BaseException:
+                try:
+                    db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                db.close()
+
+    # ------------------------------------------------------------- public API
+    def _validate_index(self, index):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError('block index must be an integer')
+        if not 0 <= index < self.block_count:
+            raise ValueError('block index %d is out of range' % index)
+
+    @staticmethod
+    def _validate_origin(read_origin):
+        if read_origin is not None and not callable(read_origin):
+            raise ValueError('read_origin must be callable')
+
+    def _read_cold(self, index, read_origin):
+        """Fetch and verify one cold block from the origin (no state change)."""
+        if read_origin is None:
+            raise RecoveryUnavailable('origin_required', index)
+        try:
+            data = read_origin(index)
+        except OSError as exc:
+            raise RecoveryUnavailable('origin_unusable', index) from exc
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise RecoveryUnavailable('origin_unusable', index)
+        data = bytes(data)
+        if len(data) != BLOCK \
+                or hashlib.sha256(data).hexdigest() != self._block_digests[index]:
+            raise RecoveryUnavailable('origin_unusable', index)
+        return data
+
+    def read_block(self, index, *, read_origin=None):
+        """Read one logical block.
+
+        Local blocks are served from their device slot with zero origin calls
+        (guest-written blocks included, even where they differ from the
+        manifest).  Cold blocks are fetched through ``read_origin`` and
+        delivered only after their length and SHA-256 match the manifest; the
+        block stays cold afterwards.
+        """
+        self._validate_index(index)
+        self._validate_origin(read_origin)
+        slot = self._local_slot(index)
+        if slot is not None:
+            data = bytes(self.device.read_slot(slot))
+            if len(data) != BLOCK:
+                raise CorruptBackup('device slot %d did not return a full '
+                                    'block' % slot)
+            return data
+        return self._read_cold(index, read_origin)
+
+    def write_block(self, index, data):
+        """Durably overwrite one logical block with guest-authoritative bytes.
+
+        A confirmed write is persistent, replaces the manifest content for
+        this block, releases its origin dependency, and survives reopen; an
+        identical retry is an ordinary overwrite.  The origin is never
+        called.
+        """
+        self._validate_index(index)
+        if isinstance(data, str) or not isinstance(
+                data, (bytes, bytearray, memoryview)):
+            raise ValueError('block data must be bytes')
+        payload = bytes(data)
+        if len(payload) != BLOCK:
+            raise ValueError('block data must be exactly %d bytes' % BLOCK)
+        slot = self._local_slot(index)
+        if slot is not None:
+            # Already local: overwrite its slot in place; the mapping is
+            # insert-only, so no bookkeeping changes.
+            self.device.write_slot(slot, payload)
+            return
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT slot FROM mapping WHERE block=?',
+                             (index,)).fetchone()
+            if row is not None:
+                # Became local between the first check and this transaction;
+                # our write is the later one and wins in place.
+                db.execute('COMMIT')
+                self.device.write_slot(row[0], payload)
+                return
+            slot = self._allocate_slot(db)
+            # The device write runs inside the immediate transaction, so two
+            # cold-block writes can never claim the same slot; a process that
+            # exits mid-write simply never commits and the block stays cold.
+            self.device.write_slot(slot, payload)
+            db.execute('INSERT INTO mapping(block, slot) VALUES (?,?)',
+                       (index, slot))
+            db.execute('COMMIT')
+        except BaseException:
+            try:
+                db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            db.close()
+
+    def hydrate(self, index, *, read_origin=None):
+        """Copy one cold block off the origin into a local device slot.
+
+        Returns ``True`` once the block is verified and durably published as
+        local.  Returns ``False`` without calling the origin when the block is
+        already local, and also when a guest write confirmed while this
+        hydration was in flight superseded it (the guest value keeps final
+        authority).  Origin validation and errors match the cold-read path.
+        A concurrent second hydration raises :class:`ArchiveBusy`.
+        """
+        self._validate_index(index)
+        self._validate_origin(read_origin)
+        lock_fd = self._try_acquire_hydrate_lock()
+        if lock_fd is None:
+            raise ArchiveBusy('another hydration is active for this volume')
+        try:
+            # Pick up records a killed hydration of another process left
+            # behind before claiming a staging slot for ourselves.
+            self._recover_staging()
+            if self._local_slot(index) is not None:
+                return False
+            data = self._read_cold(index, read_origin)
+            db = self._connect()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM mapping WHERE block=?',
+                              (index,)).fetchone() is not None:
+                    # Became local while the origin was being read.
+                    db.execute('COMMIT')
+                    return False
+                slot = self._allocate_slot(db)
+                # The durable staging record must precede the device write:
+                # it is the only evidence a later recovery can verify.
+                db.execute('INSERT INTO staging(slot, block, owner_pid, '
+                           'owner_start) VALUES (?,?,?,?)',
+                           (slot, index, os.getpid(),
+                            _proc_start_time(os.getpid())))
+                db.execute('COMMIT')
+            except BaseException:
+                try:
+                    db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                db.close()
+            try:
+                self.device.write_slot(slot, data)
+            except BaseException:
+                self._drop_staging(slot)
+                raise
+            db = self._connect()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM mapping WHERE block=?',
+                              (index,)).fetchone() is not None:
+                    # A guest write confirmed while our device write was in
+                    # flight; the guest value keeps final authority.
+                    db.execute('DELETE FROM staging WHERE slot=?', (slot,))
+                    db.execute('COMMIT')
+                    return False
+                db.execute('INSERT INTO mapping(block, slot) VALUES (?,?)',
+                           (index, slot))
+                db.execute('DELETE FROM staging WHERE slot=?', (slot,))
+                db.execute('COMMIT')
+                return True
+            except BaseException:
+                try:
+                    db.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                db.close()
+        finally:
+            self._release_hydrate_lock(lock_fd)
+
+    def detach(self):
+        """Succeed only when no block depends on the origin any more.
+
+        Raises :class:`RecoveryIncomplete` carrying the ascending tuple of
+        blocks that are still cold.  After success the origin may be removed
+        physically; this and reopened instances keep reading and writing every
+        block locally.
+        """
+        db = self._connect()
+        try:
+            mapped = {row[0] for row in db.execute('SELECT block FROM mapping')}
+        finally:
+            db.close()
+        missing = tuple(index for index in range(self.block_count)
+                        if index not in mapped)
+        if missing:
+            raise RecoveryIncomplete(missing)
+
+    # --------------------------------------------------------------- accounting
+    def storage_bytes(self):
+        """Total ``st_size`` of regular files in the state directory.
+
+        Each hard-linked inode is counted once; sidecars and leftover
+        temporary files are included.
+        """
+        seen = set()
+        total = 0
+        for current, _dirs, names in os.walk(self.path):
+            for name in names:
+                path = os.path.join(current, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += st.st_size
+        return total
+
+
 class Archive:
     def __init__(self, path, capture_limit=None):
         self.path = Path(path)
@@ -1425,6 +1980,30 @@ class Archive:
             return self._materialize(db, name)
         finally:
             db.close()
+
+    def recovery_manifest(self, name):
+        """Trusted checksum manifest of one restore point for a recovery site.
+
+        The point and its entire parent chain are verified through the same
+        directory view as ``restore`` (unknown point -> KeyError, damaged
+        chain -> CorruptBackup), for legacy and managed archives alike.  Only
+        images of 1..4096 complete 4096-byte blocks are accepted; any other
+        length raises ValueError.  Returns ``(image_sha256, block_sha256s)``:
+        the whole-image SHA-256 and one SHA-256 per 4096-byte block, all as
+        lowercase hex.  Hand the pair to :meth:`RecoveryVolume.create` at the
+        recovery site over a trusted channel.
+        """
+        data = bytes(self._verified_point_image(name))
+        if not data or len(data) % BLOCK != 0:
+            raise ValueError('restore point %r does not consist of complete '
+                             '%d-byte blocks' % (name, BLOCK))
+        if len(data) // BLOCK > RECOVERY_MAX_BLOCKS:
+            raise ValueError('restore point %r exceeds %d blocks'
+                             % (name, RECOVERY_MAX_BLOCKS))
+        digests = tuple(
+            hashlib.sha256(data[offset:offset + BLOCK]).hexdigest()
+            for offset in range(0, len(data), BLOCK))
+        return hashlib.sha256(data).hexdigest(), digests
 
     def rollback_live(self, name, volume, *, delta_limit_blocks, phase_hook=None):
         """Roll the delta blocks of an online :class:`RollbackVolume` back to
